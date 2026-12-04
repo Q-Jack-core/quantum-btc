@@ -11,12 +11,12 @@ Quantum Bitcoin (Q-BTC) is a post-quantum peer-to-peer electronic cash system bu
 
 ---
 
-## 💬 Official Community & 20,000 Blocks Milestone
+## Community & 30,000+ Blocks Milestone
 
-**The Q-BTC mainnet has successfully crossed the 20,000 block milestone!** 
-To coordinate network upgrades, gather miner feedback, and discuss the future roadmap, all active miners and early believers are welcome to join the Genesis Members.
+The Q-BTC mainnet has crossed the 30,000+ block milestone. To coordinate network upgrades, gather miner feedback, and track protocol development:
 
-👉 **Official Telegram:** [https://t.me/qbtc_genesis](https://t.me/qbtc_genesis)
+- **Technical Roadmap:** [ROADMAP.md](./ROADMAP.md)
+- **Telegram:** [https://t.me/qbtc_genesis](https://t.me/qbtc_genesis)
 
 ---
 
@@ -91,27 +91,6 @@ auto_mine start mywallet
 ```
 You will see the node begin processing hash iterations immediately. Your computer is now actively securing the Q-BTC network!
 
-### Option C: Official Stratum Pool Mining (Recommended for Hash Power Sharing)
-
-With network hashrate surpassing 6+ GH/s, solo mining on individual CPUs/GPUs may take a long time to find blocks. We recommend pointing your miners to our official reference stratum pool for steady, share-based rewards.
-
-- **Stratum Endpoint:** `stratum+tcp://144.172.110.193:3334` (Vardiff enabled)
-- **Pool Stats & Hashrate:** [http://144.172.110.193:3335/api/stats](http://144.172.110.193:3335/api/stats)
-- **Dev Fee:** 0% (Strictly cypherpunk fair-launch)
-
-#### Quick Connect Examples:
-
-**Linux / macOS Terminal:**
-```bash
-./quantum-btc --stratum stratum+tcp://144.172.110.193:3334 --address YOUR_QBTC_ADDRESS --threads 4
-```
-
-**Windows Command Prompt:**
-```bat
-quantum-btc.exe --stratum stratum+tcp://144.172.110.193:3334 --address YOUR_QBTC_ADDRESS --threads 4
-```
-
-*(Note: Replace `YOUR_QBTC_ADDRESS` with your address generated via Desktop GUI or `wallet_gen`).*
 
 ---
 
