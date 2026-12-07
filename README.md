@@ -17,6 +17,7 @@ The Q-BTC mainnet has crossed the 30,000+ block milestone. To coordinate network
 
 - **Technical Roadmap:** [ROADMAP.md](./ROADMAP.md)
 - **Telegram:** [https://t.me/qbtc_genesis](https://t.me/qbtc_genesis)
+- **Node & Service Integration Spec:** [INTEGRATION.md](./INTEGRATION.md)
 
 ---
 
@@ -181,6 +182,6 @@ $env:QBTC_MINER_BACKEND = "cuda"
 ---
 
 ## ⚠️ Disclaimer
-**The Q-BTC mainnet has successfully crossed the 20,000-block milestone and is now entering wild hash-rate expansion.** While the post-quantum baseline has been practically validated, this remains a hardcore cryptography experiment. This software is provided "as-is" without commercial promises or VC bailouts. Participate, secure the network, and bear the risks at your own discretion.
+**The Q-BTC mainnet has successfully crossed the 30,000-block milestone and is now entering wild hash-rate expansion.** While the post-quantum baseline has been practically validated, this remains a hardcore cryptography experiment. This software is provided "as-is" without commercial promises or VC bailouts. Participate, secure the network, and bear the risks at your own discretion.
 
 📄 **[Read the Official Genesis Whitepaper V2.0](./Q-BTC%20Whitepaper%20V2.0.pdf)**

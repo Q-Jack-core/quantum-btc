@@ -38,6 +38,6 @@ COPY --from=builder /usr/src/quantum-btc/target/release/quantum-btc /usr/local/b
 WORKDIR /root/.qbtc
 ENV QBTC_DATA_DIR=/root/.qbtc
 
-EXPOSE 8000 8001
+EXPOSE 8000 12001
 
 ENTRYPOINT ["qbtc-node", "--datadir", "/root/.qbtc", "--port", "8000"]
