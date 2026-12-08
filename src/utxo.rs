@@ -63,6 +63,13 @@ pub struct UtxoRecord {
     //  Removed UtxoLockState. Concurrency handled by mempool overlay.
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletUtxoItem {
+    pub outpoint: OutPoint,
+    pub record: UtxoRecord,
+    pub confirmations: u64,
+}
+
 /// Manages the unspent transaction output set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UtxoState {
@@ -143,39 +150,80 @@ impl UtxoState {
 
     /// Account for pending transactions in the mempool to provide accurate balance projection.
     pub fn get_balance(&self, pubkey_hash: &[u8; 32], current_height: u64, pending_txs: &[Transaction]) -> (u64, u64, u64) {
-        let mut mature = 0;
-        let mut locked = 0;
-        let mut pending_change = 0;
-        
-        let mut projected_utxos = self.unspent_outputs.clone();
-        
-        // 1. Remove assets that are being spent in the current mempool.
+        let mut mature = 0u64;
+        let mut locked = 0u64;
+        let mut pending_change = 0u64;
+
+        let mut mempool_spent: HashSet<OutPoint> = HashSet::new();
         for tx in pending_txs {
             for input in &tx.inputs {
-                projected_utxos.remove(&OutPoint { 
-                    tx_hash: input.previous_output_hash, 
-                    vout: input.vout 
+                mempool_spent.insert(OutPoint {
+                    tx_hash: input.previous_output_hash,
+                    vout: input.vout,
                 });
             }
-            // 2. Isolate pending mempool funds for security verification.
-            for output in &tx.outputs {
-                if output.public_key_hash == *pubkey_hash {
-                    pending_change += output.value;
+        }
+
+        for tx in pending_txs {
+            let tx_id = tx.calculate_id();
+            for (vout, output) in tx.outputs.iter().enumerate() {
+                if output.public_key_hash == *pubkey_hash
+                    && !mempool_spent.contains(&OutPoint { tx_hash: tx_id, vout: vout as u32 })
+                {
+                    pending_change = pending_change.saturating_add(output.value);
                 }
             }
         }
-        
-        for record in projected_utxos.values() {
-            if record.output.public_key_hash == *pubkey_hash {
+
+        for (outpoint, record) in &self.unspent_outputs {
+            if record.output.public_key_hash == *pubkey_hash && !mempool_spent.contains(outpoint) {
                 if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
-                    locked += record.output.value;
+                    locked = locked.saturating_add(record.output.value);
                 } else {
-                    mature += record.output.value;
+                    mature = mature.saturating_add(record.output.value);
                 }
             }
         }
         // Decouple state: (Confirmed On-Chain, Pending Mempool, Locked Coinbase)
         (mature, pending_change, locked)
+    }
+
+    pub fn get_multi_balance(
+        &self,
+        pubkey_hashes: &HashSet<[u8; 32]>,
+        current_height: u64,
+        mempool_spent: &HashSet<([u8; 32], u32)>,
+    ) -> (u64, u64) {
+        if pubkey_hashes.is_empty() {
+            return (0, 0);
+        }
+        let mut mature = 0u64;
+        let mut locked = 0u64;
+
+        for (outpoint, record) in &self.unspent_outputs {
+            if !pubkey_hashes.contains(&record.output.public_key_hash) {
+                continue;
+            }
+            if mempool_spent.contains(&(outpoint.tx_hash, outpoint.vout)) {
+                continue;
+            }
+            if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
+                locked = locked.saturating_add(record.output.value);
+            } else {
+                mature = mature.saturating_add(record.output.value);
+            }
+        }
+        (mature, locked)
+    }
+
+    pub fn get_utxos(&self, outpoints: &[OutPoint]) -> HashMap<OutPoint, UtxoRecord> {
+        let mut found = HashMap::with_capacity(outpoints.len());
+        for op in outpoints {
+            if let Some(rec) = self.unspent_outputs.get(op) {
+                found.insert(op.clone(), rec.clone());
+            }
+        }
+        found
     }
 
     // -------------------------------------------------------------------------
@@ -191,41 +239,46 @@ impl UtxoState {
         required_amount: u64,
         pending_txs: &[Transaction]
     ) -> Result<(Vec<(OutPoint, UtxoRecord)>, u64), &'static str> {
-        
-        //  Virtual projection (Mempool Overlay) eliminates need for physical locks.
-        let mut available_utxos = self.unspent_outputs.clone();
+        let mut mempool_spent: HashSet<OutPoint> = HashSet::new();
         for tx in pending_txs {
             for input in &tx.inputs {
-                available_utxos.remove(&OutPoint { tx_hash: input.previous_output_hash, vout: input.vout });
+                mempool_spent.insert(OutPoint {
+                    tx_hash: input.previous_output_hash,
+                    vout: input.vout,
+                });
             }
         }
 
         // Extract all valid, mature UTXOs belonging to the requested pubkey.
-        let mut valid_utxos: Vec<(OutPoint, UtxoRecord)> = available_utxos
-            .into_iter()
-            .filter(|(_, record)| {
+        let mut valid_utxos: Vec<(OutPoint, UtxoRecord)> = self.unspent_outputs
+            .iter()
+            .filter_map(|(op, record)| {
                 if record.output.public_key_hash != *pubkey_hash {
-                    return false;
+                    return None;
+                }
+                if mempool_spent.contains(op) {
+                    return None;
                 }
                 if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
-                    return false;
+                    return None;
                 }
-                true
+                Some((op.clone(), record.clone()))
             })
             .collect();
 
         // Apply Largest-First coin selection strategy.
-        // Tie-breaker uses tx_hash to ensure absolute deterministic selection across all nodes.
+        // Tie-breaker uses tx_hash and vout to ensure deterministic selection across all nodes.
         valid_utxos.sort_by(|a, b| {
             b.1.output.value.cmp(&a.1.output.value)
                 .then_with(|| a.0.tx_hash.cmp(&b.0.tx_hash))
+                .then_with(|| a.0.vout.cmp(&b.0.vout))
         });
 
-        let mut gathered_amount = 0;
+        let mut gathered_amount = 0u64;
         let mut selected = Vec::new();
 
         for (outpoint, record) in valid_utxos {
-            gathered_amount += record.output.value;
+            gathered_amount = gathered_amount.saturating_add(record.output.value);
             selected.push((outpoint, record));
 
             if gathered_amount >= required_amount { 
@@ -238,6 +291,107 @@ impl UtxoState {
         }
 
         Ok((selected, gathered_amount))
+    }
+
+    pub fn get_multi_spendable_utxos(
+        &self,
+        pubkey_hashes: &HashSet<[u8; 32]>,
+        current_height: u64,
+        required_amount: u64,
+        min_conf: u64,
+        mempool_spent: &HashSet<([u8; 32], u32)>,
+    ) -> Result<(Vec<(OutPoint, UtxoRecord)>, u64), &'static str> {
+        if pubkey_hashes.is_empty() {
+            return Err("Insufficient funds.");
+        }
+
+        let effective_min_conf = min_conf.max(1);
+        let mut valid_utxos: Vec<(OutPoint, UtxoRecord)> = self.unspent_outputs
+            .iter()
+            .filter_map(|(op, record)| {
+                if !pubkey_hashes.contains(&record.output.public_key_hash) {
+                    return None;
+                }
+                if mempool_spent.contains(&(op.tx_hash, op.vout)) {
+                    return None;
+                }
+                if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
+                    return None;
+                }
+                let confirmations = current_height.saturating_sub(record.height).max(1);
+                if confirmations < effective_min_conf {
+                    return None;
+                }
+                Some((op.clone(), record.clone()))
+            })
+            .collect();
+
+        valid_utxos.sort_by(|a, b| {
+            b.1.output.value.cmp(&a.1.output.value)
+                .then_with(|| a.0.tx_hash.cmp(&b.0.tx_hash))
+                .then_with(|| a.0.vout.cmp(&b.0.vout))
+        });
+
+        let mut gathered_amount = 0u64;
+        let mut selected = Vec::new();
+
+        for (outpoint, record) in valid_utxos {
+            gathered_amount = gathered_amount.saturating_add(record.output.value);
+            selected.push((outpoint, record));
+
+            if gathered_amount >= required_amount {
+                break;
+            }
+        }
+
+        if gathered_amount < required_amount {
+            return Err("Insufficient funds.");
+        }
+
+        Ok((selected, gathered_amount))
+    }
+
+    pub fn list_unspent_for_hashes(
+        &self,
+        pubkey_hashes: &HashSet<[u8; 32]>,
+        current_height: u64,
+        min_conf: u64,
+        max_conf: u64,
+        mempool_spent: &HashSet<([u8; 32], u32)>,
+    ) -> Vec<WalletUtxoItem> {
+        if pubkey_hashes.is_empty() {
+            return Vec::new();
+        }
+        let mut items: Vec<WalletUtxoItem> = self.unspent_outputs
+            .iter()
+            .filter_map(|(op, record)| {
+                if !pubkey_hashes.contains(&record.output.public_key_hash) {
+                    return None;
+                }
+                if mempool_spent.contains(&(op.tx_hash, op.vout)) {
+                    return None;
+                }
+                if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
+                    return None;
+                }
+                let confirmations = current_height.saturating_sub(record.height).max(1);
+                if confirmations < min_conf || confirmations > max_conf {
+                    return None;
+                }
+                Some(WalletUtxoItem {
+                    outpoint: op.clone(),
+                    record: record.clone(),
+                    confirmations,
+                })
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            b.record.output.value.cmp(&a.record.output.value)
+                .then_with(|| a.outpoint.tx_hash.cmp(&b.outpoint.tx_hash))
+                .then_with(|| a.outpoint.vout.cmp(&b.outpoint.vout))
+        });
+        items
     }
 
     // -------------------------------------------------------------------------
@@ -579,6 +733,36 @@ pub enum UtxoCommand {
         pending_txs: Vec<Transaction>,
         resp: oneshot::Sender<(u64, u64, u64)>,
     },
+    /// Aggregates confirmed and immature coinbase balances across a set of addresses.
+    GetMultiBalance {
+        pubkey_hashes: HashSet<[u8; 32]>,
+        current_height: u64,
+        mempool_spent: HashSet<([u8; 32], u32)>,
+        resp: oneshot::Sender<(u64, u64)>,
+    },
+    /// Selects spendable UTXOs across a set of derived wallet addresses.
+    GetMultiSpendable {
+        pubkey_hashes: HashSet<[u8; 32]>,
+        current_height: u64,
+        required_amount: u64,
+        min_conf: u64,
+        mempool_spent: HashSet<([u8; 32], u32)>,
+        resp: oneshot::Sender<Result<(Vec<(OutPoint, UtxoRecord)>, u64), &'static str>>,
+    },
+    /// Lists unspent outputs across a set of derived wallet addresses.
+    ListUnspent {
+        pubkey_hashes: HashSet<[u8; 32]>,
+        current_height: u64,
+        min_conf: u64,
+        max_conf: u64,
+        mempool_spent: HashSet<([u8; 32], u32)>,
+        resp: oneshot::Sender<Vec<WalletUtxoItem>>,
+    },
+    /// Fetches specific unspent outputs by OutPoint without cloning the full table.
+    GetUtxos {
+        outpoints: Vec<OutPoint>,
+        resp: oneshot::Sender<HashMap<OutPoint, UtxoRecord>>,
+    },
     /// Extracts a deep clone of the current state snapshot for disk persistence.
     GetSnapshot {
         resp: oneshot::Sender<UtxoState>,
@@ -641,6 +825,18 @@ impl UtxoActor {
                     }
                     UtxoCommand::GetBalance { pubkey_hash, current_height, pending_txs, resp } => {
                         let _ = resp.send(self.state.get_balance(&pubkey_hash, current_height, &pending_txs));
+                    }
+                    UtxoCommand::GetMultiBalance { pubkey_hashes, current_height, mempool_spent, resp } => {
+                        let _ = resp.send(self.state.get_multi_balance(&pubkey_hashes, current_height, &mempool_spent));
+                    }
+                    UtxoCommand::GetMultiSpendable { pubkey_hashes, current_height, required_amount, min_conf, mempool_spent, resp } => {
+                        let _ = resp.send(self.state.get_multi_spendable_utxos(&pubkey_hashes, current_height, required_amount, min_conf, &mempool_spent));
+                    }
+                    UtxoCommand::ListUnspent { pubkey_hashes, current_height, min_conf, max_conf, mempool_spent, resp } => {
+                        let _ = resp.send(self.state.list_unspent_for_hashes(&pubkey_hashes, current_height, min_conf, max_conf, &mempool_spent));
+                    }
+                    UtxoCommand::GetUtxos { outpoints, resp } => {
+                        let _ = resp.send(self.state.get_utxos(&outpoints));
                     }
                     UtxoCommand::GetSnapshot { resp } => {
                         let _ = resp.send(self.state.clone());
@@ -842,6 +1038,85 @@ mod validation_tests {
         let err = state.validate_transaction(&tx, 28_000, false).unwrap_err();
         assert!(err.contains("challenge window"), "got: {err}");
     }
+
+    #[test]
+    fn multi_address_utxo_selection_and_spend_validation() {
+        let phrase = bip39::Mnemonic::from_entropy(&[0x55u8; 16]).unwrap().to_string();
+        let wallet = crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+
+        let e0 = wallet.derive_public_entry_at(0).unwrap();
+        let e1 = wallet.derive_public_entry_at(1).unwrap();
+        let e2 = wallet.derive_public_entry_at(2).unwrap();
+
+        let mut hash_to_idx = HashMap::new();
+        hash_to_idx.insert(e0.pubkey_hash, 0u32);
+        hash_to_idx.insert(e1.pubkey_hash, 1u32);
+        hash_to_idx.insert(e2.pubkey_hash, 2u32);
+        let watched: HashSet<[u8; 32]> = hash_to_idx.keys().copied().collect();
+
+        let mut state = UtxoState::new();
+        let op1 = OutPoint { tx_hash: [1u8; 32], vout: 0 };
+        let op2 = OutPoint { tx_hash: [2u8; 32], vout: 1 };
+        state.unspent_outputs.insert(
+            op1.clone(),
+            UtxoRecord {
+                output: TxOut { value: 30_0000_0000, public_key_hash: e1.pubkey_hash, recovery: None },
+                height: 10,
+                is_coinbase: false,
+            },
+        );
+        state.unspent_outputs.insert(
+            op2.clone(),
+            UtxoRecord {
+                output: TxOut { value: 80_0000_0000, public_key_hash: e2.pubkey_hash, recovery: None },
+                height: 12,
+                is_coinbase: false,
+            },
+        );
+        state.unspent_outputs.insert(
+            OutPoint { tx_hash: [3u8; 32], vout: 0 },
+            UtxoRecord {
+                output: TxOut { value: 50_0000_0000, public_key_hash: e0.pubkey_hash, recovery: None },
+                height: 50,
+                is_coinbase: true,
+            },
+        );
+
+        let looked_up = state.get_utxos(&[op1.clone(), OutPoint { tx_hash: [9u8; 32], vout: 0 }]);
+        assert_eq!(looked_up.len(), 1);
+        assert_eq!(looked_up.get(&op1).unwrap().output.value, 30_0000_0000);
+
+        let eval_height = 100;
+        let empty_spent = HashSet::new();
+        let (mature, locked) = state.get_multi_balance(&watched, eval_height, &empty_spent);
+        assert_eq!(mature, 110_0000_0000);
+        assert_eq!(locked, 50_0000_0000);
+
+        let send_amount = 100_0000_0000u64;
+        let fee = 300_000u64;
+        let (selected, gathered) = state
+            .get_multi_spendable_utxos(&watched, eval_height, send_amount + fee, 1, &empty_spent)
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].1.output.value, 80_0000_0000);
+        assert_eq!(gathered, 110_0000_0000);
+
+        let mut inputs = Vec::new();
+        let mut signing_indices = Vec::new();
+        for (op, rec) in &selected {
+            inputs.push(TxIn { previous_output_hash: op.tx_hash, vout: op.vout });
+            signing_indices.push(*hash_to_idx.get(&rec.output.public_key_hash).unwrap());
+        }
+
+        let outputs = vec![
+            TxOut { value: send_amount, public_key_hash: [0x99u8; 32], recovery: None },
+            TxOut { value: gathered - send_amount - fee, public_key_hash: e0.pubkey_hash, recovery: None },
+        ];
+
+        let mut tx = Transaction { inputs, outputs, witnesses: vec![] };
+        let core_id = tx.calculate_id();
+        tx.witnesses = wallet.sign_inputs_parallel(&core_id, &signing_indices).unwrap();
+
+        assert_eq!(state.validate_transaction(&tx, eval_height, false), Ok(fee));
+    }
 }
-
-

@@ -1,18 +1,24 @@
 // src/rpc.rs
+mod bitcoind;
+mod wallet_rpc;
+
 use axum::{
-    extract::{State, Request},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
-    middleware::{self, Next},
-    response::Response,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::net::SocketAddr;
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
-//use crate::utxo::UtxoState;
 use crate::mempool::blind_box::QuantumMempool;
 use crate::block::Block;
 use crate::storage::QuantumStorage;
@@ -22,12 +28,18 @@ use crate::transaction::{Transaction, TxIn, TxOut, TxWitness};
 use sha2::{Digest, Sha256};
 
 // Transfer sizing (ML-DSA-65 witnesses make each input ~5.3KB).
-const TX_BASE_BYTES: u64 = 30;
-const TX_IN_BYTES: u64 = 5350;
-const TX_OUT_BYTES: u64 = 50;
+pub(crate) const TX_BASE_BYTES: u64 = 30;
+pub(crate) const TX_IN_BYTES: u64 = 5350;
+pub(crate) const TX_OUT_BYTES: u64 = 50;
+
+pub(crate) fn transfer_fee_io(input_count: u64, output_count: u64) -> u64 {
+    (TX_BASE_BYTES + input_count * TX_IN_BYTES + output_count * TX_OUT_BYTES)
+        * crate::config::MIN_RELAY_FEE_RATE
+        * 5
+}
 
 fn transfer_fee(input_count: u64) -> u64 {
-    (TX_BASE_BYTES + input_count * TX_IN_BYTES + 2 * TX_OUT_BYTES) * crate::config::MIN_RELAY_FEE_RATE * 5
+    transfer_fee_io(input_count, 2)
 }
 
 #[derive(Clone)]
@@ -125,7 +137,7 @@ pub struct VerifyTargetResponse {
 }
 
 // Constant-time comparison so response timing doesn't leak the token.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() { return false; }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -135,7 +147,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // 127.0.0.1 from reaching it through the browser. Reverse proxies can list
 // their public host names in QBTC_RPC_ALLOWED_HOSTS (or set QBTC_RPC_TOKEN).
 fn host_allowed(req: &Request) -> bool {
-    let host = match req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()) {
+    let host = match req.headers().get(header::HOST).and_then(|h| h.to_str().ok()) {
         Some(h) => h.to_ascii_lowercase(),
         None => return false,
     };
@@ -152,41 +164,289 @@ fn host_allowed(req: &Request) -> bool {
         .unwrap_or(false)
 }
 
-async fn token_auth(req: Request, next: Next) -> Result<Response, axum::http::StatusCode> {
-    let expected = std::env::var("QBTC_RPC_TOKEN").unwrap_or_default();
-    if expected.is_empty() {
-        if host_allowed(&req) { return Ok(next.run(req).await); }
-        return Err(axum::http::StatusCode::FORBIDDEN);
+fn allowed_origin_strings() -> Vec<String> {
+    let mut list: Vec<String> = [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
+    if let Ok(extra) = std::env::var("QBTC_RPC_CORS_ORIGINS") {
+        for item in extra.split(',') {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                list.push(trimmed.to_string());
+            }
+        }
     }
-    
-    if let Some(auth) = req.headers().get(axum::http::header::AUTHORIZATION) {
-        if ct_eq(auth.as_bytes(), expected.as_bytes()) { return Ok(next.run(req).await); }
+    list
+}
+
+// Blocks cross-origin browser requests (including CORS simple requests such as
+// POST text/plain) before any RPC dispatcher or file I/O runs.
+fn browser_request_blocked(req: &Request, allowed_origins: &[String]) -> bool {
+    if let Some(site) = req.headers().get("sec-fetch-site") {
+        let val = site.to_str().unwrap_or("");
+        if val.eq_ignore_ascii_case("cross-site") {
+            return true;
+        }
     }
-    Err(axum::http::StatusCode::UNAUTHORIZED)
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        match origin.to_str() {
+            Ok(o) => {
+                if !allowed_origins.iter().any(|allowed| allowed == o) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+struct RpcAuthConfig {
+    explicit_token: Option<Arc<Zeroizing<Vec<u8>>>>,
+    explicit_basic_b64: Option<Arc<Zeroizing<Vec<u8>>>>,
+    cookie_basic_b64: Option<Arc<Zeroizing<Vec<u8>>>>,
+    allowed_origins: Arc<Vec<String>>,
+}
+
+impl RpcAuthConfig {
+    fn from_env_and_datadir(datadir: &str) -> Self {
+        let token_opt = std::env::var("QBTC_RPC_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::new(Zeroizing::new(s.into_bytes())));
+
+        let rpc_user = std::env::var("QBTC_RPC_USER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let rpc_pass = std::env::var("QBTC_RPC_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty());
+
+        let basic_opt = rpc_pass.map(|pass| {
+            let user = rpc_user.unwrap_or_else(|| "qbtc".to_string());
+            let cred = Zeroizing::new(format!("{}:{}", user, pass));
+            let encoded = BASE64_STD.encode(cred.as_bytes()).into_bytes();
+            Arc::new(Zeroizing::new(encoded))
+        });
+
+        let cookie_opt = if token_opt.is_none() && basic_opt.is_none() {
+            match Self::write_cookie_file(datadir) {
+                Ok((cookie_path, b64)) => {
+                    println!("[INFO] RPC: Cookie authentication active at {}", cookie_path);
+                    Some(Arc::new(Zeroizing::new(b64.into_bytes())))
+                }
+                Err(e) => {
+                    println!("[WARN] RPC: Failed to create .cookie file ({}); JSON-RPC requires QBTC_RPC_PASSWORD or QBTC_RPC_TOKEN.", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Self {
+            explicit_token: token_opt,
+            explicit_basic_b64: basic_opt,
+            cookie_basic_b64: cookie_opt,
+            allowed_origins: Arc::new(allowed_origin_strings()),
+        }
+    }
+
+    fn write_cookie_file(datadir: &str) -> Result<(String, String), String> {
+        use rand::rngs::SysRng;
+        use rand::Rng;
+        use rand_core::UnwrapErr;
+        use std::io::Write;
+
+        fs::create_dir_all(datadir).map_err(|e| e.to_string())?;
+        let mut secret = Zeroizing::new([0u8; 32]);
+        UnwrapErr(SysRng).fill_bytes(&mut *secret);
+        let hex_secret: String = secret.iter().map(|b| format!("{:02x}", b)).collect();
+        let cookie_plain = Zeroizing::new(format!("__cookie__:{}", hex_secret));
+        let cookie_b64 = BASE64_STD.encode(cookie_plain.as_bytes());
+
+        let cookie_path = format!("{}/.cookie", datadir);
+        let mut rnd = [0u8; 8];
+        UnwrapErr(SysRng).fill_bytes(&mut rnd);
+        let tmp_path = format!("{}.tmp.{:016x}", cookie_path, u64::from_le_bytes(rnd));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let res = (|| -> Result<(), String> {
+            let mut f = opts.open(&tmp_path).map_err(|e| e.to_string())?;
+            f.write_all(cookie_plain.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
+            fs::rename(&tmp_path, &cookie_path).map_err(|e| e.to_string())
+        })();
+
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok((cookie_path, cookie_b64))
+    }
+
+    fn has_explicit_credentials(&self) -> bool {
+        self.explicit_token.is_some() || self.explicit_basic_b64.is_some()
+    }
+
+    fn verify_authorization(&self, raw_header: &[u8], allow_cookie: bool) -> bool {
+        if let Some(tok) = &self.explicit_token {
+            if ct_eq(raw_header, tok.as_slice()) {
+                return true;
+            }
+        }
+
+        let Ok(header_str) = std::str::from_utf8(raw_header) else {
+            return false;
+        };
+        let trimmed = header_str.trim();
+
+        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let bearer = trimmed[7..].trim().as_bytes();
+            if let Some(tok) = &self.explicit_token {
+                if ct_eq(bearer, tok.as_slice()) {
+                    return true;
+                }
+            }
+        }
+
+        if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+            let b64_part = trimmed[6..].trim();
+            if let Some(expected_b64) = &self.explicit_basic_b64 {
+                if ct_eq(b64_part.as_bytes(), expected_b64.as_slice()) {
+                    return true;
+                }
+            }
+            if allow_cookie {
+                if let Some(cookie_b64) = &self.cookie_basic_b64 {
+                    if ct_eq(b64_part.as_bytes(), cookie_b64.as_slice()) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(tok) = &self.explicit_token {
+                if b64_part.len() <= 512 {
+                    if let Ok(decoded) = BASE64_STD.decode(b64_part.as_bytes()) {
+                        let decoded = Zeroizing::new(decoded);
+                        if let Some(colon_pos) = decoded.iter().position(|&b| b == b':') {
+                            let pass_part = &decoded[colon_pos + 1..];
+                            if ct_eq(pass_part, tok.as_slice()) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        false
+    }
+}
+
+// Preserves zero-config local desktop/pool behavior on /api/* when no explicit
+// env credentials are set, while blocking cross-site browser requests.
+async fn legacy_api_auth(
+    State(cfg): State<RpcAuthConfig>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if browser_request_blocked(&req, &cfg.allowed_origins) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !cfg.has_explicit_credentials() {
+        if host_allowed(&req) {
+            return Ok(next.run(req).await);
+        }
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(auth) = req.headers().get(header::AUTHORIZATION) {
+        if cfg.verify_authorization(auth.as_bytes(), false) {
+            return Ok(next.run(req).await);
+        }
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+// Enforces mandatory Basic/Token/.cookie authentication on bitcoind JSON-RPC
+// routes (`POST /` and `POST /wallet/:wallet_name`).
+async fn bitcoind_rpc_auth(
+    State(cfg): State<RpcAuthConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if browser_request_blocked(&req, &cfg.allowed_origins) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !cfg.has_explicit_credentials() && !host_allowed(&req) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(auth) = req.headers().get(header::AUTHORIZATION) {
+        if cfg.verify_authorization(auth.as_bytes(), true) {
+            return next.run(req).await;
+        }
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"jsonrpc\"")],
+    )
+        .into_response()
 }
 
 // Browser origins allowed to call the RPC: the desktop app's webview, plus
 // anything listed in QBTC_RPC_CORS_ORIGINS. Arbitrary websites are refused.
 fn rpc_cors() -> CorsLayer {
-    let mut origins: Vec<axum::http::HeaderValue> = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]
+    let origins: Vec<axum::http::HeaderValue> = allowed_origin_strings()
         .iter()
         .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
         .collect();
-    if let Ok(extra) = std::env::var("QBTC_RPC_CORS_ORIGINS") {
-        origins.extend(extra.split(',').filter_map(|o| axum::http::HeaderValue::from_str(o.trim()).ok()));
-    }
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
 }
+
 pub async fn start_rpc_server(port: u16, state: RpcState) {
     let rpc_port = port + 4000;
-    let addr = SocketAddr::from(([127, 0, 0, 1], rpc_port));
-    
+    let auth_cfg = RpcAuthConfig::from_env_and_datadir(&state.datadir);
+
+    let bind_ip: IpAddr = std::env::var("QBTC_RPC_BIND")
+        .ok()
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .filter(|ip| {
+            if !ip.is_loopback() && !auth_cfg.has_explicit_credentials() {
+                println!(
+                    "[WARN] RPC: Refusing non-loopback QBTC_RPC_BIND={} without QBTC_RPC_PASSWORD or QBTC_RPC_TOKEN; binding 127.0.0.1.",
+                    ip
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+    let addr = SocketAddr::new(bind_ip, rpc_port);
+
     let cors = rpc_cors();
-    
-    let app = Router::new()
+    let bitcoind_ctx = bitcoind::BitcoindRpcContext::new(state.clone());
+
+    let legacy_app = Router::new()
         .route("/api/get_info", get(get_node_info))
         .route("/api/get_balance", post(get_tactical_balance)) 
         .route("/api/execute_transfer", post(execute_transfer)) 
@@ -197,23 +457,39 @@ pub async fn start_rpc_server(port: u16, state: RpcState) {
         .route("/api/verify_target", post(verify_tactical_target))
         .route("/api/get_block_template", post(api_get_block_template))
         .route("/api/submit_block", post(api_submit_block))
-        .route("/api/get_block", post(get_block_by_height));
+        .route("/api/get_block", post(get_block_by_height))
+        .route_layer(middleware::from_fn_with_state(auth_cfg.clone(), legacy_api_auth))
+        .with_state(state);
 
-    let app = app.route_layer(middleware::from_fn(token_auth)).layer(cors).with_state(state);
+    let jsonrpc_app = Router::new()
+        .route("/", post(bitcoind::handle_jsonrpc_root))
+        .route("/wallet/:wallet_name", post(bitcoind::handle_jsonrpc_wallet))
+        .route_layer(middleware::from_fn_with_state(auth_cfg, bitcoind_rpc_auth))
+        .with_state(bitcoind_ctx);
 
-    println!("[INFO] RPC: Server listening on http://127.0.0.1:{}", rpc_port);
+    let app = legacy_app
+        .merge(jsonrpc_app)
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(cors);
+
+    println!("[INFO] RPC: Server listening on http://{}", addr);
     let listener = TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
+
 async fn api_wallet_unlock(State(state): State<RpcState>, Json(req): Json<WalletActionReq>) -> Json<WalletActionRes> {
     let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
     match crate::wallet::QuantumWallet::load_from_disk_secure(&state.datadir, &req.wallet_name, &pwd) {
-        Ok(w) => Json(WalletActionRes {
-            success: true,
-            message: "Vault unlocked successfully.".to_string(),
-            address: Some(w.qbtc_address),
-            mnemonic: None
-        }),
+        Ok(mut w) => {
+            let addr = w.qbtc_address.clone();
+            w.zeroize_secrets();
+            Json(WalletActionRes {
+                success: true,
+                message: "Vault unlocked successfully.".to_string(),
+                address: Some(addr),
+                mnemonic: None
+            })
+        },
         Err(e) => Json(WalletActionRes {
             success: false,
             message: format!("Access Denied: {}", e),
@@ -231,11 +507,14 @@ async fn api_wallet_gen(State(state): State<RpcState>, Json(req): Json<WalletAct
     let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
     
     match crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase) {
-        Ok(w) => {
+        Ok(mut w) => {
             if let Err(e) = w.create_on_disk_secure(&state.datadir, &req.wallet_name, &pwd) {
+                w.zeroize_secrets();
                 return Json(WalletActionRes { success: false, message: e, address: None, mnemonic: None });
             }
-            Json(WalletActionRes { success: true, message: "Wallet initialized successfully.".to_string(), address: Some(w.qbtc_address), mnemonic: Some(phrase) })
+            let addr = w.qbtc_address.clone();
+            w.zeroize_secrets();
+            Json(WalletActionRes { success: true, message: "Wallet initialized successfully.".to_string(), address: Some(addr), mnemonic: Some(phrase) })
         },
         Err(e) => Json(WalletActionRes { success: false, message: e, address: None, mnemonic: None })
     }
@@ -245,11 +524,14 @@ async fn api_wallet_restore(State(state): State<RpcState>, Json(req): Json<Walle
     if let Some(phrase) = req.mnemonic {
         let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
         match crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase) {
-            Ok(w) => {
+            Ok(mut w) => {
                 if let Err(e) = w.create_on_disk_secure(&state.datadir, &req.wallet_name, &pwd) {
+                    w.zeroize_secrets();
                     return Json(WalletActionRes { success: false, message: e, address: None, mnemonic: None });
                 }
-                Json(WalletActionRes { success: true, message: "Wallet restored successfully.".to_string(), address: Some(w.qbtc_address), mnemonic: None })
+                let addr = w.qbtc_address.clone();
+                w.zeroize_secrets();
+                Json(WalletActionRes { success: true, message: "Wallet restored successfully.".to_string(), address: Some(addr), mnemonic: None })
             },
             Err(e) => Json(WalletActionRes { success: false, message: e, address: None, mnemonic: None })
         }
@@ -293,7 +575,7 @@ async fn get_tactical_balance(State(state): State<RpcState>, Json(req): Json<Bal
             locked_sats: 0,  // Added missing field to satisfy Rust compiler
             spendable_utxos: 0,
             max_send_sats: 0,
-            max_send_fee_sats: 0,
+            max_send_fee_sats: u64::default(),
             max_send_inputs: 0,
         });
     }
@@ -364,7 +646,7 @@ async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<Transfe
     let target_wallet = req.wallet_name.unwrap_or_else(|| "default".to_string());
     let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
     
-    let my_wallet = match crate::wallet::QuantumWallet::load_from_disk_secure(&state.datadir, &target_wallet, &pwd) {
+    let mut my_wallet = match crate::wallet::QuantumWallet::load_from_disk_secure(&state.datadir, &target_wallet, &pwd) {
         Ok(w) => w,
         Err(e) => return Json(ApiResponse { success: false, message: format!("AUTHORIZATION FAILED: {}", e), tx_hash: None }),
     };
@@ -381,6 +663,7 @@ async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<Transfe
     }
 
     if !is_valid_target {
+        my_wallet.zeroize_secrets();
         return Json(ApiResponse { success: false, message: "INVALID TARGET: Base58 Checksum Failed.".to_string(), tx_hash: None });
     }
 
@@ -478,6 +761,7 @@ async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<Transfe
                     public_key: my_wallet.public_key.clone(),
                 });
             }
+            my_wallet.zeroize_secrets();
             
             let tx = Transaction { inputs, outputs, witnesses };
             let tx_hash = tx.calculate_id();
@@ -507,7 +791,10 @@ async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<Transfe
                 }
             }
         }
-        Err(e) => Json(ApiResponse { success: false, message: e.to_string(), tx_hash: None }),
+        Err(e) => {
+            my_wallet.zeroize_secrets();
+            Json(ApiResponse { success: false, message: e.to_string(), tx_hash: None })
+        }
     }
 }
 
@@ -819,13 +1106,17 @@ async fn api_submit_block(State(state): State<RpcState>, Json(req): Json<SubmitB
         }
     }
 }
+
 #[cfg(test)]
 mod validation_tests {
     use super::*;
 
     fn req_with_host(h: &str) -> Request {
-        axum::http::Request::builder().uri("/api/get_info").header(axum::http::header::HOST, h)
-            .body(axum::body::Body::empty()).unwrap()
+        axum::http::Request::builder()
+            .uri("/api/get_info")
+            .header(header::HOST, h)
+            .body(axum::body::Body::empty())
+            .unwrap()
     }
 
     #[test]
@@ -842,5 +1133,42 @@ mod validation_tests {
         assert!(host_allowed(&req_with_host("[::1]:12001")));
         assert!(!host_allowed(&req_with_host("evil.example:12001")));
         assert!(!host_allowed(&req_with_host("127.0.0.1.evil.example")));
+    }
+
+    #[test]
+    fn cookie_and_basic_auth_and_csrf_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap();
+        let (cookie_path, cookie_b64) = RpcAuthConfig::write_cookie_file(datadir).unwrap();
+        let raw_cookie = fs::read_to_string(&cookie_path).unwrap();
+        assert!(raw_cookie.starts_with("__cookie__:"));
+
+        let cfg = RpcAuthConfig {
+            explicit_token: None,
+            explicit_basic_b64: None,
+            cookie_basic_b64: Some(Arc::new(Zeroizing::new(cookie_b64.clone().into_bytes()))),
+            allowed_origins: Arc::new(vec!["tauri://localhost".to_string()]),
+        };
+
+        let valid_hdr = format!("Basic {}", cookie_b64);
+        assert!(cfg.verify_authorization(valid_hdr.as_bytes(), true));
+        assert!(!cfg.verify_authorization(valid_hdr.as_bytes(), false));
+        assert!(!cfg.verify_authorization(b"Basic d3Jvbmc6cGFzcw==", true));
+
+        let evil_req = axum::http::Request::builder()
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:12001")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(browser_request_blocked(&evil_req, &cfg.allowed_origins));
+
+        let tauri_req = axum::http::Request::builder()
+            .uri("/api/get_info")
+            .header(header::HOST, "127.0.0.1:12001")
+            .header(header::ORIGIN, "tauri://localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!browser_request_blocked(&tauri_req, &cfg.allowed_origins));
     }
 }
