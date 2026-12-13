@@ -1,6 +1,6 @@
 # GPU mining
 
-The node ships an optional CUDA backend for the SHA-256d proof of work. It is
+The node ships an optional CUDA backend for the SHA-256 proof of work. It is
 off by default: without it, and without a CUDA toolkit installed, the node
 builds and mines on the CPU exactly as before.
 
