@@ -45,7 +45,8 @@ impl ConsensusEngine {
             anchor_target,
             anchor_timestamp,
             latest_block_timestamp,
-            height_diff
+            height_diff,
+            chain_length >= crate::config::ASERT_CUBIC_FIX_HEIGHT,
         );
 
         // Log target only once per block height

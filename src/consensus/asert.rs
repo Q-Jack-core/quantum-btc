@@ -11,13 +11,38 @@ pub const ASERT_HALF_LIFE: i64 = 43200;
 // 16-bit precision shift (65536)
 pub const RADIX: i64 = 16; 
 
+/// Fractional factor used below ASERT_CUBIC_FIX_HEIGHT.
+/// Formula: 65536 + frac + frac^2 / 2 + frac^3 / 4
+/// It matches 2^x at x = 0 only and reaches 2.75 as x approaches 1. Kept
+/// bit for bit, because every block below the activation height depends on it.
+fn legacy_factor(frac: i128) -> i128 {
+    let mut multiplier = 65536i128;
+    multiplier = multiplier.saturating_add(frac);
+    multiplier = multiplier.saturating_add((frac.saturating_mul(frac)) >> (RADIX + 1));
+    multiplier.saturating_add((frac.saturating_mul(frac).saturating_mul(frac)) / 17179869184i128) // 4 * 65536^2 (2^34)
+}
+
+/// Canonical ASERTi3-2d approximation of 65536 * 2^(frac / 65536), for
+/// 0 <= frac < 65536. Within 0.013% of 2^x and non-decreasing, including
+/// across the boundary between two half-life windows.
+fn canonical_factor(frac: i128) -> i128 {
+    65536
+        + ((195_766_423_245_049i128 * frac
+            + 971_821_376i128 * frac * frac
+            + 5_127i128 * frac * frac * frac
+            + (1i128 << 47))
+            >> 48)
+}
+
 /// Calculates the next target using strict 128-bit integer math.
 /// Ensures cross-platform determinism.
+/// `canonical` selects the fractional factor; see ASERT_CUBIC_FIX_HEIGHT.
 pub fn calculate_asert_target(
     anchor_target: u64,
     anchor_time: u64,
     current_time: u64,
     height_diff: u64,
+    canonical: bool,
 ) -> u64 {
     // 1. Calculate the ideal time elapsed
     // saturating_mul prevents overflow if height_diff is astronomically large
@@ -43,13 +68,8 @@ pub fn calculate_asert_target(
     let shifts = exponent >> RADIX; 
     let frac = exponent & ((1i128 << RADIX) - 1); 
 
-    // 4. Power-of-Two Cubic Polynomial for the fractional window
-    // Formula: 65536 + frac + frac^2 / 2 + frac^3 / 4
-    // Consensus-locked hybrid curve within 16-bit fractional bounds.
-    let mut multiplier = 65536i128;
-    multiplier = multiplier.saturating_add(frac);
-    multiplier = multiplier.saturating_add((frac.saturating_mul(frac)) >> (RADIX + 1));
-    multiplier = multiplier.saturating_add((frac.saturating_mul(frac).saturating_mul(frac)) / 17179869184i128); // 4 * 65536^2 (2^34)
+    // 4. Factor for the fractional part of the exponent, 16-bit fixed point.
+    let multiplier = if canonical { canonical_factor(frac) } else { legacy_factor(frac) };
 
     // 5. Apply the multiplier to the target using u128 to prevent overflow
     let mut new_target = (anchor_target as u128)
@@ -96,7 +116,7 @@ mod reference_tests {
         let height_diff = 100;
         let current_time = anchor_time + (height_diff * IDEAL_BLOCK_TIME_SECONDS as u64);
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, current_time, height_diff),
+            calculate_asert_target(anchor_target, anchor_time, current_time, height_diff, false),
             anchor_target
         );
     }
@@ -109,11 +129,11 @@ mod reference_tests {
         let ideal_time = anchor_time + (height_diff * IDEAL_BLOCK_TIME_SECONDS as u64);
 
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, ideal_time + ASERT_HALF_LIFE as u64, height_diff),
+            calculate_asert_target(anchor_target, anchor_time, ideal_time + ASERT_HALF_LIFE as u64, height_diff, false),
             2_000_000
         );
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, ideal_time - ASERT_HALF_LIFE as u64, height_diff),
+            calculate_asert_target(anchor_target, anchor_time, ideal_time - ASERT_HALF_LIFE as u64, height_diff, false),
             500_000
         );
     }
@@ -125,11 +145,11 @@ mod reference_tests {
         let height_diff = 100;
 
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, 181_600, height_diff),
+            calculate_asert_target(anchor_target, anchor_time, 181_600, height_diff, false),
             1_656_250
         );
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, 138_400, height_diff),
+            calculate_asert_target(anchor_target, anchor_time, 138_400, height_diff, false),
             828_125
         );
     }
@@ -140,12 +160,56 @@ mod reference_tests {
         let anchor_time = 100_000;
 
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, anchor_time + 100_000_000, 1),
+            calculate_asert_target(anchor_target, anchor_time, anchor_time + 100_000_000, 1, false),
             0x0000_0000_FFFF_FFFFu64
         );
         assert_eq!(
-            calculate_asert_target(anchor_target, anchor_time, anchor_time, 100_000),
+            calculate_asert_target(anchor_target, anchor_time, anchor_time, 100_000, false),
             1
         );
+    }
+
+    /// The factor over one whole window, and the first value of the next one.
+    fn window(factor: fn(i128) -> i128) -> Vec<i128> {
+        (0..65536).map(factor).chain(std::iter::once(2 * factor(0))).collect()
+    }
+
+    #[test]
+    fn canonical_factor_never_decreases_across_a_half_life() {
+        assert!(window(canonical_factor).windows(2).all(|w| w[0] <= w[1]));
+        // The legacy curve does, at the boundary: 2.75 falls back to 2.
+        let legacy = window(legacy_factor);
+        assert!(legacy[65535] > legacy[65536]);
+        assert_eq!(legacy[65535], 180_221);
+    }
+
+    #[test]
+    fn canonical_factor_stays_within_0_013_percent_of_two_to_the_x() {
+        for frac in 0..65536i128 {
+            let exact = 65536.0 * (frac as f64 / 65536.0).exp2();
+            let error = (canonical_factor(frac) as f64 / exact - 1.0).abs();
+            assert!(error < 0.000_13, "frac {}: error {}", frac, error);
+        }
+    }
+
+    /// One more second of lateness never makes a block harder to mine.
+    #[test]
+    fn canonical_target_never_falls_as_blocks_get_later() {
+        let at = |t: u64| calculate_asert_target(1_000_000_000, 100_000, t, 1_000, true);
+        let ideal = 100_000 + 600_000;
+        let span = 2 * ASERT_HALF_LIFE as u64;
+        assert!((ideal - span..ideal + span).all(|t| at(t) <= at(t + 1)));
+    }
+
+    #[test]
+    fn both_factors_agree_on_whole_half_lives() {
+        let ideal = 100_000 + 600_000u64;
+        for k in 0..4u64 {
+            let t = ideal + k * ASERT_HALF_LIFE as u64;
+            assert_eq!(
+                calculate_asert_target(1_000_000, 100_000, t, 1_000, true),
+                calculate_asert_target(1_000_000, 100_000, t, 1_000, false),
+            );
+        }
     }
 }
