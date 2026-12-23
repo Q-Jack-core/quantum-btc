@@ -39,3 +39,10 @@ pub const COINBASE_MATURITY: u64 = 100;
 
 // Hard fork activation height for consensus security patch v2.3.0
 pub const CONSENSUS_HARDFORK_V2_HEIGHT: u64 = 21_500;
+
+// Height from which the ASERT fractional factor uses the canonical ASERTi3-2d
+// cubic instead of the legacy curve. The legacy curve reaches 2.75 rather than
+// 2 at the end of each half-life window, so the target drops by 27% where the
+// next window begins. Every node and miner must run this code before the
+// height is reached. u64::MAX means not scheduled: no block is affected.
+pub const ASERT_CUBIC_FIX_HEIGHT: u64 = u64::MAX;
