@@ -46,3 +46,12 @@ pub const CONSENSUS_HARDFORK_V2_HEIGHT: u64 = 21_500;
 // next window begins. Every node and miner must run this code before the
 // height is reached. u64::MAX means not scheduled: no block is affected.
 pub const ASERT_CUBIC_FIX_HEIGHT: u64 = u64::MAX;
+
+// Height from which a block may not create an output that already exists in
+// the UTXO set, and the coinbase input must carry the block height in its
+// vout. Without these rules a miner can repeat the txid of an earlier
+// coinbase: the new output replaces the old record, and when that block is
+// disconnected in a reorg the output is deleted and the original never comes
+// back. Both rules only tighten validation, and the miner has always written
+// the height into vout. u64::MAX means not scheduled: no block is affected.
+pub const UNIQUE_OUTPUTS_HEIGHT: u64 = u64::MAX;

@@ -535,6 +535,12 @@ impl UtxoState {
 
     /// Mutates the UTXO state based on a validated block and generates an undo log.
     pub fn process_block(&mut self, block: &Block, height: u64, is_historical: bool) -> Result<UtxoUndoLog, &'static str> {
+        let unique_outputs = height >= crate::config::UNIQUE_OUTPUTS_HEIGHT;
+        self.process_block_with(block, height, is_historical, unique_outputs)
+    }
+
+    /// `unique_outputs` turns on the two rules described at UNIQUE_OUTPUTS_HEIGHT.
+    fn process_block_with(&mut self, block: &Block, height: u64, is_historical: bool, unique_outputs: bool) -> Result<UtxoUndoLog, &'static str> {
         if block.transactions.is_empty() {
             return Err("Consensus Violation: Block contains no transactions.");
         }
@@ -558,6 +564,11 @@ impl UtxoState {
 
             if is_coinbase {
                 if !is_null_input { return Err("Block index 0 is not a valid coinbase transaction."); }
+                // The height in vout gives every coinbase its own txid. The
+                // genesis coinbase predates the rule.
+                if unique_outputs && height > 0 && tx.inputs[0].vout != height as u32 {
+                    return Err("Consensus Violation: Coinbase input does not carry the block height.");
+                }
             } else {
                 if is_null_input { return Err("Coinbase transaction detected at index > 0."); }
                 
@@ -608,6 +619,11 @@ impl UtxoState {
             // Populate virtual cache for subsequent transactions in the SAME block
             for (out_idx, output) in tx.outputs.iter().enumerate() {
                 let new_op = OutPoint { tx_hash: tx_core_hash, vout: out_idx as u32 };
+                // Inserting over a live record would replace it, and the undo
+                // log has no way to bring it back.
+                if unique_outputs && self.unspent_outputs.contains_key(&new_op) {
+                    return Err("Consensus Violation: Transaction would overwrite an existing unspent output.");
+                }
                 virtual_utxo_cache.insert(new_op, UtxoRecord {
                     output: output.clone(),
                     height,
@@ -991,7 +1007,7 @@ mod validation_tests {
         assert!(!tampered_tx.verify_witness(0, &core_hash));
 
         let coinbase = Transaction {
-            inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout: 0 }],
+            inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout: 200 }],
             outputs: vec![TxOut { value: 50_0000_0000, public_key_hash: [0u8; 32], recovery: None }],
             witnesses: vec![],
         };
@@ -1118,5 +1134,154 @@ mod validation_tests {
         tx.witnesses = wallet.sign_inputs_parallel(&core_id, &signing_indices).unwrap();
 
         assert_eq!(state.validate_transaction(&tx, eval_height, false), Ok(fee));
+    }
+}
+
+#[cfg(test)]
+mod unique_outputs_tests {
+    use super::*;
+    use crate::consensus::MAX_TARGET;
+    use crate::transaction::{TxIn, TxOut, TxWitness};
+    use std::collections::BTreeMap;
+
+    const REWARD: u64 = 50_0000_0000;
+    const MINER: [u8; 32] = [5u8; 32];
+
+    /// A coinbase paying the full reward to `to`, with `vout` in its input.
+    fn coinbase(vout: u32, to: [u8; 32]) -> Transaction {
+        Transaction {
+            inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout }],
+            outputs: vec![TxOut { value: REWARD, public_key_hash: to, recovery: None }],
+            witnesses: vec![TxWitness { signature: vec![], public_key: vec![] }],
+        }
+    }
+
+    fn block(txs: Vec<Transaction>) -> Block {
+        Block::new([1u8; 32], txs, MAX_TARGET, 0)
+    }
+
+    fn first_output(tx: &Transaction) -> OutPoint {
+        OutPoint { tx_hash: tx.calculate_id(), vout: 0 }
+    }
+
+    fn snapshot(state: &UtxoState) -> BTreeMap<([u8; 32], u32), (u64, [u8; 32], u64, bool)> {
+        state
+            .unspent_outputs
+            .iter()
+            .map(|(op, r)| ((op.tx_hash, op.vout), (r.output.value, r.output.public_key_hash, r.height, r.is_coinbase)))
+            .collect()
+    }
+
+    /// A ledger holding one coinbase output mined at height 1000.
+    fn mined_at_1000() -> (UtxoState, Transaction) {
+        let mut state = UtxoState::new();
+        let original = coinbase(1_000, MINER);
+        state.process_block_with(&block(vec![original.clone()]), 1_000, false, true).unwrap();
+        (state, original)
+    }
+
+    fn assert_refused(state: &mut UtxoState, b: &Block, height: u64, reason: &str) {
+        let before = snapshot(state);
+        let err = state.process_block_with(b, height, false, true).err().expect("the block should be refused");
+        assert!(err.contains(reason), "expected `{reason}`, got: {err}");
+        assert_eq!(snapshot(state), before, "a refused block must not change the UTXO set");
+    }
+
+    // Below the activation height the old behaviour is kept, and this is what
+    // it allows: a later block repeats an earlier coinbase, the record is
+    // replaced, and disconnecting that block deletes the output for good.
+    #[test]
+    fn without_the_rules_a_repeated_coinbase_destroys_the_original_on_reorg() {
+        let mut state = UtxoState::new();
+        let original = coinbase(1_000, MINER);
+        state.process_block_with(&block(vec![original.clone()]), 1_000, false, false).unwrap();
+        let op = first_output(&original);
+        let before = snapshot(&state);
+
+        let repeat = coinbase(1_000, MINER);
+        assert_eq!(repeat.calculate_id(), original.calculate_id());
+        let undo = state.process_block_with(&block(vec![repeat]), 1_500, false, false).unwrap();
+        assert_eq!(state.unspent_outputs[&op].height, 1_500);
+        assert_eq!(state.unspent_outputs.len(), 1);
+        assert!(undo.spent_utxos.is_empty());
+
+        state.disconnect_block(&undo).unwrap();
+        assert!(!state.unspent_outputs.contains_key(&op));
+        assert_ne!(snapshot(&state), before);
+    }
+
+    #[test]
+    fn a_coinbase_repeated_at_a_later_height_is_refused() {
+        let (mut state, original) = mined_at_1000();
+        let repeat = block(vec![coinbase(1_000, MINER)]);
+        assert_refused(&mut state, &repeat, 1_500, "does not carry the block height");
+        assert_eq!(state.unspent_outputs[&first_output(&original)].height, 1_000);
+    }
+
+    #[test]
+    fn a_coinbase_must_carry_its_own_height() {
+        let (mut state, _) = mined_at_1000();
+        for wrong in [0u32, 1_000, 1_499, 1_501, u32::MAX] {
+            let b = block(vec![coinbase(wrong, [6u8; 32])]);
+            assert_refused(&mut state, &b, 1_500, "does not carry the block height");
+        }
+        let honest = block(vec![coinbase(1_500, [6u8; 32])]);
+        assert!(state.process_block_with(&honest, 1_500, false, true).is_ok());
+    }
+
+    #[test]
+    fn an_output_that_already_exists_cannot_be_created_again() {
+        // The coinbase is well formed for its height, but its output is
+        // already in the UTXO set.
+        let mut state = UtxoState::new();
+        let cb = coinbase(1_500, MINER);
+        let op = first_output(&cb);
+        state.unspent_outputs.insert(op.clone(), UtxoRecord {
+            output: TxOut { value: REWARD, public_key_hash: MINER, recovery: None },
+            height: 900,
+            is_coinbase: true,
+        });
+        assert_refused(&mut state, &block(vec![cb.clone()]), 1_500, "would overwrite an existing unspent output");
+        assert_eq!(state.unspent_outputs[&op].height, 900);
+
+        // Once the earlier output is gone the same block is fine.
+        state.unspent_outputs.remove(&op);
+        assert!(state.process_block_with(&block(vec![cb]), 1_500, false, true).is_ok());
+    }
+
+    #[test]
+    fn the_same_miner_and_reward_give_a_new_txid_at_every_height() {
+        let mut state = UtxoState::new();
+        let mut undo = Vec::new();
+        for height in 1_000..1_003u64 {
+            let b = block(vec![coinbase(height as u32, MINER)]);
+            undo.push(state.process_block_with(&b, height, false, true).unwrap());
+        }
+        assert_eq!(state.unspent_outputs.len(), 3);
+
+        // Disconnecting the tip removes its own coinbase and nothing else.
+        state.disconnect_block(&undo.pop().unwrap()).unwrap();
+        assert_eq!(state.unspent_outputs.len(), 2);
+        assert!(state.unspent_outputs.contains_key(&first_output(&coinbase(1_000, MINER))));
+        assert!(state.unspent_outputs.contains_key(&first_output(&coinbase(1_001, MINER))));
+    }
+
+    #[test]
+    fn the_genesis_coinbase_is_exempt() {
+        let genesis = Block::genesis();
+        assert_ne!(genesis.transactions[0].inputs[0].vout, 0);
+        assert!(UtxoState::new().process_block_with(&genesis, 0, true, true).is_ok());
+    }
+
+    #[test]
+    fn process_block_applies_the_rules_from_the_configured_height() {
+        // Still inside the first reward era, so the full reward is valid here.
+        let height = 200_000u64;
+        let active = height >= crate::config::UNIQUE_OUTPUTS_HEIGHT;
+        let wrong_height = block(vec![coinbase(7, MINER)]);
+        assert_eq!(UtxoState::new().process_block(&wrong_height, height, false).is_err(), active);
+
+        let honest = block(vec![coinbase(height as u32, MINER)]);
+        assert!(UtxoState::new().process_block(&honest, height, false).is_ok());
     }
 }
