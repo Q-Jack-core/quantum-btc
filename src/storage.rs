@@ -409,6 +409,12 @@ impl QuantumStorage {
                 // L1 MEMORY UPGRADE: Demote the block index to prevent dangling ghost pointers.
                 if let Some(idx) = vault.map_block_index.get_mut(hash_to_kill) {
                     idx.has_data = false;
+                    // On disk as well: a restart rebuilds the active chain from
+                    // these records, and would pick this branch again without
+                    // its blocks or its UTXO changes.
+                    let mut idx_key = PREFIX_BLOCK_INDEX.to_vec();
+                    idx_key.extend_from_slice(hash_to_kill);
+                    batch.put(&idx_key, bincode::serialize(idx).unwrap());
                 }
             }
 
@@ -993,5 +999,26 @@ mod hardening_tests {
         overlay.insert([0xC; 32], idx(0xC, [0xA; 32], 7));
         overlay.insert([0xB; 32], idx(0xB, [0u8; 32], 1));
         assert_eq!(storage.find_fork_lca(&[0xA; 32], &[0xB; 32], &overlay), None);
+    }
+
+    /// A node that stops right after a rollback, before the new branch is
+    /// written, has to come back at the fork point.
+    #[test]
+    fn a_rolled_back_branch_stays_gone_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = QuantumStorage::new(dir.path());
+        let mut chain = Vec::new();
+        for height in 0..5u64 {
+            let mut block = Block::genesis();
+            block.header.timestamp += height;
+            block.header.previous_hash = chain.last().copied().unwrap_or([0; 32]);
+            chain.push(block.calculate_hash());
+            storage.commit_state_transition(block, height, &UtxoUndoLog::new(), &UtxoState::new(), height as u128 + 1);
+        }
+        storage.rollback_chain(2);
+        assert_eq!(storage.get_chain_list(), chain[..3]);
+        drop(storage);
+        let storage = QuantumStorage::new(dir.path());
+        assert_eq!(storage.get_chain_list(), chain[..3]);
     }
 }
