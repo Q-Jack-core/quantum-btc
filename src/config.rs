@@ -54,4 +54,4 @@ pub const ASERT_CUBIC_FIX_HEIGHT: u64 = u64::MAX;
 // disconnected in a reorg the output is deleted and the original never comes
 // back. Both rules only tighten validation, and the miner has always written
 // the height into vout. u64::MAX means not scheduled: no block is affected.
-pub const UNIQUE_OUTPUTS_HEIGHT: u64 = u64::MAX;
+pub const UNIQUE_OUTPUTS_HEIGHT: u64 = 0;
