@@ -267,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for item in drop_iter {
             if let Ok((key, _)) = item {
                 // Absolute namespace isolation: Target UTXO data, strictly avoid SYS_ metadata.
-                if key.starts_with(b"UTXO_") {
+                if storage::is_rebuilt_by_rescan(&key) {
                     wipe_batch.delete(&key);
                     drop_count += 1;
                     wipe_cursor += 1;
@@ -304,8 +304,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         for i in 0..total_blocks {
             let block_hash = &chain[i];
-            if let Some(block) = storage.get_block_by_hash(block_hash, true) {
+            // The L2 rules read the envelope, which is a witness.
+            let core_only = (i as u64) < quantum_btc::config::L2_ACTIVATION_HEIGHT;
+            if let Some(block) = storage.get_block_by_hash(block_hash, core_only) {
                 if let Ok(undo_log) = virgin_state.process_block(&block, i as u64, true) {
+                    storage::put_l2_change(&mut flush_batch, i as u64, block_hash, &undo_log);
                     for op in &undo_log.newly_created_outpoints {
                         if let Some(record) = virgin_state.unspent_outputs.get(op) {
                             let mut utxo_key = b"UTXO_".to_vec();

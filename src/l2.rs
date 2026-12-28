@@ -2,8 +2,10 @@
 // The format of L2 transactions on L1: custody outputs, tickets and the
 // envelope that carries proofs.
 //
-// Nothing here is called by consensus yet. The rules that use it activate at
+// No consensus rule uses this yet. Those that will activate at
 // L2_ACTIVATION_HEIGHT, which is not scheduled.
+
+pub mod state;
 
 use sha2::{Digest, Sha256};
 

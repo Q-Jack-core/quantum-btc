@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use serde::{Serialize, Deserialize};
 use crate::transaction::{Transaction, TxIn, TxOut, OutPoint, TxWitness};
 use crate::block::Block;
+use crate::l2::state::{L2Change, L2State};
 
 // Consensus Constants
 // -----------------------------------------------------------------------------
@@ -41,11 +42,16 @@ pub struct UtxoUndoLog {
     
     /// New UTXOs created by this block.
     pub newly_created_outpoints: Vec<OutPoint>,
+
+    /// What the block did to the L2 state, if anything. Stored under its own
+    /// key: UNDO_ records are positional and exist for every block so far.
+    #[serde(skip)]
+    pub l2: Option<L2Change>,
 }
 
 impl UtxoUndoLog {
     pub fn new() -> Self {
-        Self { spent_utxos: Vec::new(), newly_created_outpoints: Vec::new() }
+        Self { spent_utxos: Vec::new(), newly_created_outpoints: Vec::new(), l2: None }
     }
 }
 
@@ -77,6 +83,9 @@ pub struct UtxoState {
     pub unspent_outputs: HashMap<OutPoint, UtxoRecord>,
     //  Q-SigCache to prevent ML-DSA-65 CPU exhaustion attacks.
     pub verified_tx_cache: HashSet<[u8; 32]>,
+    /// The L2's side of the ledger, which moves with the UTXO set.
+    #[serde(skip)]
+    pub l2: L2State,
 }
 
 /// Upper bound for any single amount or sum of amounts.
@@ -107,12 +116,17 @@ impl UtxoState {
         Self { 
             unspent_outputs: HashMap::new(),
             verified_tx_cache: HashSet::new(),
+            l2: L2State::default(),
         }
     }
 
     /// Disconnects a block and restores the previous state.
     pub fn disconnect_block(&mut self, undo_log: &UtxoUndoLog) -> Result<(), &'static str> {
         // Restore spent UTXOs before removing newly created ones to preserve dependency topological order.
+
+        if let Some(change) = &undo_log.l2 {
+            self.l2.undo(change);
+        }
 
         // 1. Un-spend: Restore previously spent UTXOs first.
         let mut resurrected_count = 0;

@@ -12,6 +12,7 @@ use std::sync::RwLock;
 use crate::block::{Block, BlockHeader, BlockIndex}; 
 use crate::utxo::{UtxoState, UtxoUndoLog}; 
 use crate::transaction::TxWitness;
+use crate::l2::state::{Image, L2Change, L2State, PAGE_BYTES};
 use serde::{Serialize, Deserialize};
 
 /// Storage prefixes for RocksDB key-value partition.
@@ -21,6 +22,41 @@ const PREFIX_CORE_BLOCK: &[u8] = b"BLK_";  // Core block transaction data.
 const PREFIX_WITNESS: &[u8] = b"WIT_";     // ML-DSA-65 signature payloads.
 const PREFIX_UNDO_LOG: &[u8] = b"UNDO_";   // State rollback logs.
 const PREFIX_UTXO: &[u8] = b"UTXO_";       // Granular UTXO physical records.
+const KEY_L2_META: &[u8] = b"L2M_";        // Current L2 meta record.
+const PREFIX_L2_PAGE: &[u8] = b"L2P_";     // Pages of the claimed-account bitmap.
+const PREFIX_L2_UNDO: &[u8] = b"L2U_";     // L2 rollback records.
+
+fn l2_undo_key(height: u64, block_hash: &[u8; 32]) -> Vec<u8> {
+    [PREFIX_L2_UNDO, &height.to_be_bytes(), block_hash].concat()
+}
+
+fn put_l2_image(batch: &mut WriteBatch, image: &Image) {
+    match &image.meta {
+        Some(meta) => batch.put(KEY_L2_META, bincode::serialize(meta).expect("Fatal: L2 meta serialization fault")),
+        None => batch.delete(KEY_L2_META),
+    }
+    for (number, page) in &image.pages {
+        let key = [PREFIX_L2_PAGE, &number.to_be_bytes()].concat();
+        match page {
+            Some(page) => batch.put(key, page.as_slice()),
+            None => batch.delete(key),
+        }
+    }
+}
+
+/// Adds a block's L2 changes and the record that undoes them to the batch that
+/// carries its UTXO changes. Blocks have to be added in chain order.
+pub fn put_l2_change(batch: &mut WriteBatch, height: u64, block_hash: &[u8; 32], undo_log: &UtxoUndoLog) {
+    if let Some(change) = &undo_log.l2 {
+        batch.put(l2_undo_key(height, block_hash), change.before.encode());
+        put_l2_image(batch, change.after.as_ref().expect("Fatal: committing an undone L2 change"));
+    }
+}
+
+/// Whether a key holds state that a rescan rebuilds.
+pub fn is_rebuilt_by_rescan(key: &[u8]) -> bool {
+    [PREFIX_UTXO, KEY_L2_META, PREFIX_L2_PAGE, PREFIX_L2_UNDO].iter().any(|p| key.starts_with(p))
+}
 
 // =============================================================================
 // Data Structures for Post-Quantum SegWit
@@ -397,6 +433,11 @@ impl QuantumStorage {
                     }
                 }
 
+                if let Some(image) = self.get_l2_undo(height, hash_to_kill) {
+                    put_l2_image(&mut batch, &image);
+                    batch.delete(l2_undo_key(height, hash_to_kill));
+                }
+
                 // Phase 2: Eradicate Block, Witness, and Undo Data.
                 let mut core_key = PREFIX_CORE_BLOCK.to_vec(); core_key.extend_from_slice(hash_to_kill);
                 batch.delete(&core_key);
@@ -608,9 +649,41 @@ impl QuantumStorage {
         key.extend_from_slice(&height.to_be_bytes());
         key.extend_from_slice(block_hash);
         match self.db.get(&key) {
-            Ok(Some(bytes)) => bincode::deserialize(&bytes).ok(),
+            Ok(Some(bytes)) => bincode::deserialize::<UtxoUndoLog>(&bytes).ok().map(|mut undo| {
+                undo.l2 = self
+                    .get_l2_undo(height, block_hash)
+                    .map(|before| L2Change { before, after: None });
+                undo
+            }),
             _ => None,
         }
+    }
+
+    /// The L2 state before a block, if the block changed it. A damaged record
+    /// is fatal: going on without it would leave the L2 on another state than
+    /// the rest of the network.
+    fn get_l2_undo(&self, height: u64, block_hash: &[u8; 32]) -> Option<Image> {
+        let bytes = self.db.get(l2_undo_key(height, block_hash)).expect("Fatal: L2 undo read failed")?;
+        Some(Image::decode(&bytes).expect("Fatal: L2 undo record is damaged. Run with --rescan."))
+    }
+
+    fn load_l2_state(&self) -> Option<L2State> {
+        let mut state = L2State::default();
+        if let Some(bytes) = self.db.get(KEY_L2_META).ok()? {
+            state.meta = Some(bincode::deserialize(&bytes).ok()?);
+        }
+        for item in self.db.iterator(IteratorMode::From(PREFIX_L2_PAGE, Direction::Forward)) {
+            let (key, page) = item.ok()?;
+            if !key.starts_with(PREFIX_L2_PAGE) {
+                break;
+            }
+            let number: [u8; 4] = key[PREFIX_L2_PAGE.len()..].try_into().ok()?;
+            if page.len() != PAGE_BYTES {
+                return None;
+            }
+            state.put_page(u32::from_be_bytes(number), Some(std::sync::Arc::new(page.into_vec())));
+        }
+        Some(state)
     }
 
     // -------------------------------------------------------------------------
@@ -720,6 +793,8 @@ impl QuantumStorage {
         // 3. Granular UTXO State Atomic Commits (Crash-Safe)
         // Ensure UTXO mutations are strictly bound to block advancement via WriteBatch.
         
+        put_l2_change(&mut batch, height, &block_hash, undo_log);
+
         // Phase A: Physically eradicate spent UTXOs from disk.
         for (outpoint, _) in &undo_log.spent_utxos {
             let mut utxo_key = PREFIX_UTXO.to_vec();
@@ -824,6 +899,7 @@ impl QuantumStorage {
             batch.put(&undo_key, bincode::serialize(&inst.undo_log).unwrap());
 
             // 3. Chronological UTXO State Mutations
+            put_l2_change(&mut batch, inst.height, &block_hash, &inst.undo_log);
             for (outpoint, _) in &inst.undo_log.spent_utxos {
                 let mut utxo_key = PREFIX_UTXO.to_vec();
                 utxo_key.extend_from_slice(&outpoint.tx_hash);
@@ -910,6 +986,12 @@ impl QuantumStorage {
             }
         }
         
+        let Some(l2) = self.load_l2_state() else {
+            println!("[ERROR] Fatal: L2 state records are damaged. Run with --rescan to rebuild them.");
+            return None;
+        };
+        state.l2 = l2;
+
         println!("[INFO] Storage: Reconstructed {} granular UTXOs from physical layer.", loaded_count);
         Some(state)
     }
@@ -1020,5 +1102,173 @@ mod hardening_tests {
         drop(storage);
         let storage = QuantumStorage::new(dir.path());
         assert_eq!(storage.get_chain_list(), chain[..3]);
+    }
+
+    /// Drives the L2 state through the same calls the node makes and checks
+    /// that a restart at any point finds what memory holds.
+    struct Node {
+        dir: tempfile::TempDir,
+        storage: Option<QuantumStorage>,
+        state: UtxoState,
+        tip: [u8; 32],
+        /// State after each block, by height.
+        history: Vec<L2State>,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = QuantumStorage::new(dir.path());
+            let mut node = Self { dir, storage: Some(storage), state: UtxoState::new(), tip: [0; 32], history: vec![] };
+            node.connect(1, 0);
+            node
+        }
+
+        fn db(&self) -> &QuantumStorage {
+            self.storage.as_ref().unwrap()
+        }
+
+        /// The next block. What it does depends on its height and the branch.
+        fn build(&mut self, branch: u64) -> BatchCommitInstruction {
+            let height = self.history.len() as u64;
+            let mut block = Block::genesis();
+            block.header.timestamp = 1_000 * branch + height;
+            block.header.previous_hash = self.tip;
+            self.tip = block.calculate_hash();
+            let pool = crate::transaction::OutPoint { tx_hash: [branch as u8; 32], vout: height as u32 };
+            // Far apart, so the forced exit of block 2 has run out by block 4.
+            let l2_height = 100 + 2_000 * height;
+            let mut work = self.state.l2.begin_block(l2_height);
+            match height {
+                1 => work.start([1; 32], pool).unwrap(),
+                2 => {
+                    work.advance([branch as u8 + 1; 32], pool.clone()).unwrap();
+                    work.open_force(7, branch as u32, [3; 32], pool).unwrap();
+                }
+                h if h >= 5 && h % 3 != 0 => {
+                    // Two pages, the first shared by every block.
+                    work.claim((h * 10 + branch) as u32).unwrap();
+                    work.claim((h * 40_000 + branch) as u32).unwrap();
+                }
+                _ => {}
+            }
+            let mut undo_log = UtxoUndoLog::new();
+            undo_log.l2 = work.finish();
+            if let Some(change) = &undo_log.l2 {
+                self.state.l2.apply(change);
+            }
+            self.history.push(self.state.l2.clone());
+            BatchCommitInstruction { block, height, undo_log, accumulated_work: height as u128 + 1 }
+        }
+
+        fn connect(&mut self, blocks: usize, branch: u64) {
+            for _ in 0..blocks {
+                let i = self.build(branch);
+                self.db().commit_state_transition(i.block, i.height, &i.undo_log, &self.state, i.accumulated_work);
+            }
+        }
+
+        fn connect_batch(&mut self, blocks: usize, branch: u64) {
+            let batch = (0..blocks).map(|_| self.build(branch)).collect();
+            self.db().commit_state_batch(batch, &self.state);
+        }
+
+        /// Memory first and then the disk, as a reorganisation does.
+        fn roll_back_to(&mut self, height: usize) {
+            let chain = self.db().get_chain_list();
+            for h in (height + 1..chain.len()).rev() {
+                let undo = self.db().get_undo_log(h as u64, &chain[h]).unwrap();
+                self.state.disconnect_block(&undo).unwrap();
+                self.history.pop();
+                assert!(self.state.l2 == self.history[h - 1], "memory after undoing {h}");
+            }
+            self.db().rollback_chain(height);
+            self.tip = chain[height];
+        }
+
+        fn restart(&mut self) {
+            self.storage = None;
+            self.storage = Some(QuantumStorage::new(self.dir.path()));
+            assert!(self.db().load_utxo_state().unwrap().l2 == self.state.l2, "disk and memory disagree");
+            assert_eq!(self.db().get_chain_list().len(), self.history.len(), "chain after a restart");
+            assert_eq!(self.db().get_chain_list().last(), Some(&self.tip));
+        }
+
+        fn l2_keys(&self) -> usize {
+            self.db().db.iterator(IteratorMode::Start).filter(|i| i.as_ref().unwrap().0.starts_with(b"L2")).count()
+        }
+    }
+
+    #[test]
+    fn l2_state_survives_a_restart_after_any_kind_of_write() {
+        let mut node = Node::new();
+        node.restart();
+        for _ in 0..9 {
+            node.connect(1, 1);
+            node.restart();
+        }
+        assert!(node.state.l2.meta.as_ref().unwrap().frozen_at.is_some());
+        node.connect_batch(12, 1);
+        node.restart();
+        for height in [18, 11, 6, 3] {
+            node.roll_back_to(height);
+            node.restart();
+        }
+        // Another branch over the same pages, then all the way back.
+        node.connect_batch(14, 2);
+        node.restart();
+        node.connect(3, 2);
+        node.restart();
+        node.roll_back_to(0);
+        node.restart();
+        assert!(node.state.l2 == L2State::default());
+        assert_eq!(node.l2_keys(), 0, "records left behind");
+    }
+
+    #[test]
+    fn a_rescan_wipes_every_l2_record_and_no_block_data() {
+        let mut node = Node::new();
+        node.connect(9, 1);
+        let (mut wiped, mut kept) = (0, 0);
+        for item in node.db().db.iterator(IteratorMode::Start) {
+            let (key, _) = item.unwrap();
+            if is_rebuilt_by_rescan(&key) {
+                wiped += 1;
+            } else {
+                assert!(!key.starts_with(b"L2"));
+                kept += 1;
+            }
+        }
+        assert_eq!(wiped, node.l2_keys());
+        assert!(wiped > 0 && kept > 0);
+    }
+
+    #[test]
+    fn damaged_l2_records_stop_the_node_from_starting() {
+        let mut node = Node::new();
+        node.connect(9, 1);
+        assert!(node.db().load_utxo_state().is_some());
+        for (key, value) in [(b"L2M_".to_vec(), vec![1]), (b"L2P_\0\0\0\0".to_vec(), vec![0; 10]), (b"L2P_x".to_vec(), vec![0; PAGE_BYTES])] {
+            let good = node.db().db.get(&key).unwrap();
+            node.db().db.put(&key, &value).unwrap();
+            assert!(node.db().load_utxo_state().is_none(), "{key:?}");
+            match good {
+                Some(v) => node.db().db.put(&key, v).unwrap(),
+                None => node.db().db.delete(&key).unwrap(),
+            }
+        }
+        assert!(node.db().load_utxo_state().is_some());
+    }
+
+    /// More than 30,000 UNDO_ records exist on every node.
+    #[test]
+    fn the_l2_field_does_not_change_an_undo_record() {
+        let mut node = Node::new();
+        let mut undo = node.build(1).undo_log;
+        assert!(undo.l2.is_some());
+        undo.newly_created_outpoints.push(crate::transaction::OutPoint { tx_hash: [4; 32], vout: 1 });
+        let bytes = bincode::serialize(&undo).unwrap();
+        assert_eq!(bytes, bincode::serialize(&(&undo.spent_utxos, &undo.newly_created_outpoints)).unwrap());
+        assert!(bincode::deserialize::<UtxoUndoLog>(&bytes).unwrap().l2.is_none());
     }
 }
