@@ -969,7 +969,7 @@ async fn dispatch_method(
         "ping" => Ok(Value::Null),
         "uptime" => Ok(json!(ctx.started_at.elapsed().as_secs())),
         "help" => Ok(json!(
-            "Q-BTC v2.7.0 bitcoind JSON-RPC compatibility layer. Supported groups: blockchain, mempool, rawtransactions, wallet."
+            "Q-BTC v2.7.1 bitcoind JSON-RPC compatibility layer. Supported groups: blockchain, mempool, rawtransactions, wallet."
         )),
 
         "getblockcount" => {
@@ -1147,7 +1147,7 @@ async fn dispatch_method(
             let min_fee_per_kb = crate::config::MIN_RELAY_FEE_RATE * 4 * 1000;
             Ok(json!({
                 "version": 207000,
-                "subversion": "/Q-BTC:2.7.0(ML-DSA-65)/",
+                "subversion": "/Q-BTC:2.7.1(ML-DSA-65)/",
                 "protocolversion": 70016,
                 "localservices": "0000000000000409",
                 "localrelay": true,
