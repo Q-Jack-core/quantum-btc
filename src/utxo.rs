@@ -63,6 +63,36 @@ pub struct UtxoRecord {
     //  Removed UtxoLockState. Concurrency handled by mempool overlay.
 }
 
+/// The first block height at which the recovery key can spend an output that was
+/// confirmed at `height`.
+pub fn recoverable_from(height: u64, recovery: &crate::transaction::RecoveryInfo) -> u64 {
+    height.saturating_add(recovery.recovery_delay).saturating_add(RECOVERY_CHALLENGE_WINDOW)
+}
+
+/// Confirmed coins of a wallet, in satoshis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalletBalance {
+    pub mature: u64,
+    /// Coinbase outputs that cannot be spent yet.
+    pub locked: u64,
+    /// Outputs whose recovery key belongs to somebody else. In neither of the
+    /// other two, and never picked to pay with.
+    pub recoverable: u64,
+}
+
+impl WalletBalance {
+    fn add(&mut self, record: &UtxoRecord, current_height: u64, is_ours: impl Fn(&[u8; 32]) -> bool) {
+        let part = if record.output.is_recoverable_by_other(is_ours) {
+            &mut self.recoverable
+        } else if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
+            &mut self.locked
+        } else {
+            &mut self.mature
+        };
+        *part = part.saturating_add(record.output.value);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletUtxoItem {
     pub outpoint: OutPoint,
@@ -149,9 +179,9 @@ impl UtxoState {
     // -------------------------------------------------------------------------
 
     /// Account for pending transactions in the mempool to provide accurate balance projection.
-    pub fn get_balance(&self, pubkey_hash: &[u8; 32], current_height: u64, pending_txs: &[Transaction]) -> (u64, u64, u64) {
-        let mut mature = 0u64;
-        let mut locked = 0u64;
+    pub fn get_balance(&self, pubkey_hash: &[u8; 32], current_height: u64, pending_txs: &[Transaction]) -> (WalletBalance, u64) {
+        let is_ours = |hash: &[u8; 32]| hash == pubkey_hash;
+        let mut balance = WalletBalance::default();
         let mut pending_change = 0u64;
 
         let mut mempool_spent: HashSet<OutPoint> = HashSet::new();
@@ -168,6 +198,7 @@ impl UtxoState {
             let tx_id = tx.calculate_id();
             for (vout, output) in tx.outputs.iter().enumerate() {
                 if output.public_key_hash == *pubkey_hash
+                    && !output.is_recoverable_by_other(is_ours)
                     && !mempool_spent.contains(&OutPoint { tx_hash: tx_id, vout: vout as u32 })
                 {
                     pending_change = pending_change.saturating_add(output.value);
@@ -177,15 +208,11 @@ impl UtxoState {
 
         for (outpoint, record) in &self.unspent_outputs {
             if record.output.public_key_hash == *pubkey_hash && !mempool_spent.contains(outpoint) {
-                if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
-                    locked = locked.saturating_add(record.output.value);
-                } else {
-                    mature = mature.saturating_add(record.output.value);
-                }
+                balance.add(record, current_height, is_ours);
             }
         }
-        // Decouple state: (Confirmed On-Chain, Pending Mempool, Locked Coinbase)
-        (mature, pending_change, locked)
+        // Decouple state: (Confirmed On-Chain, Pending Mempool)
+        (balance, pending_change)
     }
 
     pub fn get_multi_balance(
@@ -193,12 +220,8 @@ impl UtxoState {
         pubkey_hashes: &HashSet<[u8; 32]>,
         current_height: u64,
         mempool_spent: &HashSet<([u8; 32], u32)>,
-    ) -> (u64, u64) {
-        if pubkey_hashes.is_empty() {
-            return (0, 0);
-        }
-        let mut mature = 0u64;
-        let mut locked = 0u64;
+    ) -> WalletBalance {
+        let mut balance = WalletBalance::default();
 
         for (outpoint, record) in &self.unspent_outputs {
             if !pubkey_hashes.contains(&record.output.public_key_hash) {
@@ -207,13 +230,9 @@ impl UtxoState {
             if mempool_spent.contains(&(outpoint.tx_hash, outpoint.vout)) {
                 continue;
             }
-            if record.is_coinbase && current_height < record.height.saturating_add(COINBASE_MATURITY) {
-                locked = locked.saturating_add(record.output.value);
-            } else {
-                mature = mature.saturating_add(record.output.value);
-            }
+            balance.add(record, current_height, |hash| pubkey_hashes.contains(hash));
         }
-        (mature, locked)
+        balance
     }
 
     pub fn get_utxos(&self, outpoints: &[OutPoint]) -> HashMap<OutPoint, UtxoRecord> {
@@ -253,7 +272,9 @@ impl UtxoState {
         let mut valid_utxos: Vec<(OutPoint, UtxoRecord)> = self.unspent_outputs
             .iter()
             .filter_map(|(op, record)| {
-                if record.output.public_key_hash != *pubkey_hash {
+                if record.output.public_key_hash != *pubkey_hash
+                    || record.output.is_recoverable_by_other(|hash| hash == pubkey_hash)
+                {
                     return None;
                 }
                 if mempool_spent.contains(op) {
@@ -309,7 +330,9 @@ impl UtxoState {
         let mut valid_utxos: Vec<(OutPoint, UtxoRecord)> = self.unspent_outputs
             .iter()
             .filter_map(|(op, record)| {
-                if !pubkey_hashes.contains(&record.output.public_key_hash) {
+                if !pubkey_hashes.contains(&record.output.public_key_hash)
+                    || record.output.is_recoverable_by_other(|hash| pubkey_hashes.contains(hash))
+                {
                     return None;
                 }
                 if mempool_spent.contains(&(op.tx_hash, op.vout)) {
@@ -747,14 +770,14 @@ pub enum UtxoCommand {
         pubkey_hash: [u8; 32],
         current_height: u64,
         pending_txs: Vec<Transaction>,
-        resp: oneshot::Sender<(u64, u64, u64)>,
+        resp: oneshot::Sender<(WalletBalance, u64)>,
     },
     /// Aggregates confirmed and immature coinbase balances across a set of addresses.
     GetMultiBalance {
         pubkey_hashes: HashSet<[u8; 32]>,
         current_height: u64,
         mempool_spent: HashSet<([u8; 32], u32)>,
-        resp: oneshot::Sender<(u64, u64)>,
+        resp: oneshot::Sender<WalletBalance>,
     },
     /// Selects spendable UTXOs across a set of derived wallet addresses.
     GetMultiSpendable {
@@ -1104,7 +1127,7 @@ mod validation_tests {
 
         let eval_height = 100;
         let empty_spent = HashSet::new();
-        let (mature, locked) = state.get_multi_balance(&watched, eval_height, &empty_spent);
+        let WalletBalance { mature, locked, .. } = state.get_multi_balance(&watched, eval_height, &empty_spent);
         assert_eq!(mature, 110_0000_0000);
         assert_eq!(locked, 50_0000_0000);
 

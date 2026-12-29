@@ -19,12 +19,12 @@ use super::bitcoind::{
     RPC_WALLET_NOT_SPECIFIED, RPC_WALLET_PASSPHRASE_INCORRECT, RPC_WALLET_UNLOCK_NEEDED,
     RPC_WALLET_WRONG_ENC_STATE, RpcErr, RpcParams, RpcResult, UnlockedSession,
     broadcast_verified_tx, decode_raw_tx_bytes, encode_raw_tx_hex, hex_decode, hex_encode,
-    is_coinbase_tx, is_node_in_ibd, parse_amount_to_sats, parse_hash32, sats_to_btc_value,
-    script_pubkey_hex, signed_sats_to_btc_value, sync_chain_index,
+    is_coinbase_tx, is_node_in_ibd, parse_amount_to_sats, parse_hash32, recoveries_of,
+    recovery_to_json, sats_to_btc_value, script_pubkey_hex, signed_sats_to_btc_value, sync_chain_index,
 };
 use super::{TX_BASE_BYTES, TX_IN_BYTES, TX_OUT_BYTES, transfer_fee_io};
 use crate::config::{COINBASE_MATURITY, MAX_WALLET_TX_BYTES};
-use crate::transaction::{OutPoint, Transaction, TxIn, TxOut, TxWitness};
+use crate::transaction::{OutPoint, RecoveryInfo, Transaction, TxIn, TxOut, TxWitness};
 use crate::utxo::{DUST_LIMIT, MAX_MONEY, UtxoCommand};
 use crate::wallet::{
     DEFAULT_GAP_LIMIT, DEFAULT_KEYPOOL_SIZE, DerivedAddressEntry, KeypoolError, QuantumWallet,
@@ -200,7 +200,10 @@ fn mempool_balance_overlay(
 
     for (&txid, entry) in &mp.tx_pool {
         for (vout, out) in entry.tx.outputs.iter().enumerate() {
-            if watched.contains(&out.public_key_hash) && !spent.contains(&(txid, vout as u32)) {
+            if watched.contains(&out.public_key_hash)
+                && !out.is_recoverable_by_other(|h| watched.contains(h))
+                && !spent.contains(&(txid, vout as u32))
+            {
                 pending_sats = pending_sats.saturating_add(out.value);
             }
         }
@@ -282,6 +285,7 @@ pub(super) async fn dispatch_wallet_method(
         "listreceivedbyaddress" => rpc_listreceivedbyaddress(ctx, url_wallet, params).await,
         "listunspent" => rpc_listunspent(ctx, url_wallet, params).await,
         "gettransaction" => rpc_gettransaction(ctx, url_wallet, params).await,
+        "qbtc_claimrecoverable" => rpc_claimrecoverable(ctx, url_wallet).await,
         "listsinceblock" => rpc_listsinceblock(ctx, url_wallet, params).await,
         "listtransactions" => rpc_listtransactions(ctx, url_wallet, params).await,
         "sendtoaddress" => rpc_sendtoaddress(ctx, url_wallet, params).await,
@@ -486,7 +490,7 @@ async fn rpc_getwalletinfo(ctx: &BitcoindRpcContext, url_wallet: Option<&str>) -
             resp: resp_tx,
         })
         .await;
-    let (mature_sats, locked_sats) = resp_rx.await.unwrap_or((0, 0));
+    let balance = resp_rx.await.unwrap_or_default();
 
     sync_chain_index(ctx).await;
     let tx_count = {
@@ -512,9 +516,10 @@ async fn rpc_getwalletinfo(ctx: &BitcoindRpcContext, url_wallet: Option<&str>) -
         "walletname": wname,
         "walletversion": 169900,
         "format": "mldsa65_hd",
-        "balance": sats_to_btc_value(mature_sats),
+        "balance": sats_to_btc_value(balance.mature),
         "unconfirmed_balance": sats_to_btc_value(pending_sats),
-        "immature_balance": sats_to_btc_value(locked_sats),
+        "immature_balance": sats_to_btc_value(balance.locked),
+        "recoverable_balance": sats_to_btc_value(balance.recoverable),
         "txcount": tx_count,
         "keypoolsize": free_pool,
         "paytxfee": sats_to_btc_value(0),
@@ -983,7 +988,7 @@ async fn rpc_listaddressgroupings(
     url_wallet: Option<&str>,
 ) -> RpcResult {
     let wname = resolve_wallet_name(ctx, url_wallet)?;
-    let (idx, _, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
+    let (idx, by_hash, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
     let (mempool_spent, _) = mempool_balance_overlay(ctx, &watched);
     let current_height = ctx.state.storage.get_chain_list().len() as u64;
 
@@ -1004,6 +1009,9 @@ async fn rpc_listaddressgroupings(
 
     let mut balances: HashMap<[u8; 32], u64> = HashMap::new();
     for item in utxos {
+        if item.record.output.is_recoverable_by_other(|h| by_hash.contains_key(h)) {
+            continue;
+        }
         *balances.entry(item.record.output.public_key_hash).or_insert(0) += item.record.output.value;
     }
 
@@ -1024,7 +1032,7 @@ async fn rpc_getbalance(
 ) -> RpcResult {
     let wname = resolve_wallet_name(ctx, url_wallet)?;
     let min_conf = params.opt_u64(1, "minconf", 0)?;
-    let (_, _, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
+    let (_, by_hash, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
     let (mempool_spent, pending_sats) = mempool_balance_overlay(ctx, &watched);
     let current_height = ctx.state.storage.get_chain_list().len() as u64;
 
@@ -1040,7 +1048,7 @@ async fn rpc_getbalance(
                 resp: resp_tx,
             })
             .await;
-        let (mature_sats, _) = resp_rx.await.unwrap_or((0, 0));
+        let mature_sats = resp_rx.await.unwrap_or_default().mature;
         let total = if min_conf == 0 {
             mature_sats.saturating_add(pending_sats)
         } else {
@@ -1063,7 +1071,12 @@ async fn rpc_getbalance(
         })
         .await;
     let items = resp_rx.await.unwrap_or_default();
-    let sum: u64 = items.iter().map(|i| i.record.output.value).sum();
+    let sum: u64 = items
+        .iter()
+        .map(|i| &i.record.output)
+        .filter(|out| !out.is_recoverable_by_other(|h| by_hash.contains_key(h)))
+        .map(|out| out.value)
+        .sum();
     Ok(sats_to_btc_value(sum))
 }
 
@@ -1094,13 +1107,14 @@ async fn rpc_getbalances(ctx: &BitcoindRpcContext, url_wallet: Option<&str>) -> 
             resp: resp_tx,
         })
         .await;
-    let (mature_sats, locked_sats) = resp_rx.await.unwrap_or((0, 0));
+    let balance = resp_rx.await.unwrap_or_default();
 
     Ok(json!({
         "mine": {
-            "trusted": sats_to_btc_value(mature_sats),
+            "trusted": sats_to_btc_value(balance.mature),
             "untrusted_pending": sats_to_btc_value(pending_sats),
-            "immature": sats_to_btc_value(locked_sats),
+            "immature": sats_to_btc_value(balance.locked),
+            "recoverable": sats_to_btc_value(balance.recoverable),
         }
     }))
 }
@@ -1140,8 +1154,8 @@ async fn rpc_getreceivedbyaddress(
                     if itx.is_coinbase && confs < COINBASE_MATURITY {
                         continue;
                     }
-                    for &(val, out_pkh) in itx.outputs.iter() {
-                        if out_pkh == pkh {
+                    for (vout, &(val, out_pkh)) in itx.outputs.iter().enumerate() {
+                        if out_pkh == pkh && foreign_recovery(&itx.recoveries, vout, &by_hash).is_none() {
                             total_sats = total_sats.saturating_add(val);
                         }
                     }
@@ -1154,7 +1168,7 @@ async fn rpc_getreceivedbyaddress(
         let (_, mp_txs) = mempool_core_txs(ctx);
         for (_, tx, _, _) in mp_txs {
             for out in &tx.outputs {
-                if out.public_key_hash == pkh {
+                if out.public_key_hash == pkh && !out.is_recoverable_by_other(|h| by_hash.contains_key(h)) {
                     total_sats = total_sats.saturating_add(out.value);
                 }
             }
@@ -1173,7 +1187,7 @@ async fn rpc_listreceivedbyaddress(
     let min_conf = params.opt_u64(0, "minconf", 1)?;
     let include_empty = params.opt_bool(1, "include_empty", false)?;
 
-    let (idx, _, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
+    let (idx, by_hash, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
     sync_chain_index(ctx).await;
     let chain_len = ctx.state.storage.get_chain_list().len() as u64;
 
@@ -1189,8 +1203,10 @@ async fn rpc_listreceivedbyaddress(
                             continue;
                         }
                         let mut matched_val = 0u64;
-                        for &(val, out_pkh) in itx.outputs.iter() {
-                            if out_pkh == entry.pubkey_hash {
+                        for (vout, &(val, out_pkh)) in itx.outputs.iter().enumerate() {
+                            if out_pkh == entry.pubkey_hash
+                                && foreign_recovery(&itx.recoveries, vout, &by_hash).is_none()
+                            {
                                 matched_val = matched_val.saturating_add(val);
                             }
                         }
@@ -1212,7 +1228,9 @@ async fn rpc_listreceivedbyaddress(
         let (_, mp_txs) = mempool_core_txs(ctx);
         for (txid, tx, _, _) in mp_txs {
             for out in &tx.outputs {
-                if watched.contains(&out.public_key_hash) {
+                if watched.contains(&out.public_key_hash)
+                    && !out.is_recoverable_by_other(|h| by_hash.contains_key(h))
+                {
                     let slot = totals
                         .entry(out.public_key_hash)
                         .or_insert_with(|| (0, u64::MAX, Vec::new()));
@@ -1303,7 +1321,8 @@ async fn rpc_listunspent(
                 Some(e) => (e.address.clone(), e.label.clone()),
                 None => (QuantumWallet::encode_qbtc_address(&pkh), String::new()),
             };
-            results.push(json!({
+            let foreign = item.record.output.is_recoverable_by_other(|h| by_hash.contains_key(h));
+            let mut unspent = json!({
                 "txid": hex_encode(&item.outpoint.tx_hash),
                 "vout": item.outpoint.vout,
                 "address": addr,
@@ -1314,8 +1333,13 @@ async fn rpc_listunspent(
                 "confirmations": item.confirmations,
                 "spendable": true,
                 "solvable": true,
-                "safe": true,
-            }));
+                "safe": !foreign,
+            });
+            if let Some(recovery) = &item.record.output.recovery {
+                unspent["recovery"] = recovery_to_json(recovery, Some(item.record.height));
+                unspent["recoverable_by_other"] = json!(foreign);
+            }
+            results.push(unspent);
         }
     }
 
@@ -1332,7 +1356,7 @@ async fn rpc_listunspent(
                             String::new(),
                         ),
                     };
-                    results.push(json!({
+                    let mut unspent = json!({
                         "txid": hex_encode(&txid),
                         "vout": vout,
                         "address": addr,
@@ -1344,7 +1368,13 @@ async fn rpc_listunspent(
                         "spendable": false,
                         "solvable": true,
                         "safe": false,
-                    }));
+                    });
+                    if let Some(recovery) = &out.recovery {
+                        unspent["recovery"] = recovery_to_json(recovery, None);
+                        unspent["recoverable_by_other"] =
+                            json!(out.is_recoverable_by_other(|h| by_hash.contains_key(h)));
+                    }
+                    results.push(unspent);
                 }
             }
         }
@@ -1361,11 +1391,25 @@ struct TxAccountingSummary {
     details: Vec<Value>,
 }
 
+/// The recovery key of an output, unless it has none or one of this wallet.
+fn foreign_recovery<'a>(
+    recoveries: &'a [(u32, RecoveryInfo)],
+    vout: usize,
+    by_hash: &HashMap<[u8; 32], DerivedAddressEntry>,
+) -> Option<&'a RecoveryInfo> {
+    let (_, recovery) = recoveries.iter().find(|(n, _)| *n as usize == vout)?;
+    (!by_hash.contains_key(&recovery.recovery_hash)).then_some(recovery)
+}
+
+/// `height` is where the transaction was confirmed, if it was.
+#[allow(clippy::too_many_arguments)]
 fn summarize_wallet_tx(
     is_coinbase: bool,
     confirmations: u64,
+    height: Option<u64>,
     inputs: &[OutPoint],
     outputs: &[(u64, [u8; 32])],
+    recoveries: &[(u32, RecoveryInfo)],
     by_hash: &HashMap<[u8; 32], DerivedAddressEntry>,
     lookup_parent_output: impl Fn(&OutPoint) -> Option<(u64, [u8; 32])>,
 ) -> TxAccountingSummary {
@@ -1388,14 +1432,27 @@ fn summarize_wallet_tx(
 
     let mut total_out_sats = 0u64;
     let mut credit_sats = 0u64;
-    for &(val, pkh) in outputs {
+    let mut details = Vec::new();
+    for (vout, &(val, pkh)) in outputs.iter().enumerate() {
         total_out_sats = total_out_sats.saturating_add(val);
-        if by_hash.contains_key(&pkh) {
-            credit_sats = credit_sats.saturating_add(val);
+        let Some(entry) = by_hash.get(&pkh) else { continue };
+        // A category of its own: whoever credits deposits looks for "receive",
+        // and these coins can be taken back.
+        if let Some(recovery) = foreign_recovery(recoveries, vout, by_hash) {
+            details.push(json!({
+                "address": entry.address,
+                "category": "recoverable",
+                "amount": sats_to_btc_value(val),
+                "label": entry.label,
+                "vout": vout,
+                "recovery": recovery_to_json(recovery, height),
+            }));
+            continue;
         }
+        credit_sats = credit_sats.saturating_add(val);
     }
 
-    if debit_sats == 0 && credit_sats == 0 {
+    if debit_sats == 0 && credit_sats == 0 && details.is_empty() {
         return TxAccountingSummary {
             touches_wallet: false,
             debit_sats: 0,
@@ -1411,7 +1468,7 @@ fn summarize_wallet_tx(
         0
     };
 
-    let mut details = Vec::new();
+    let recoverable = |vout| foreign_recovery(recoveries, vout, by_hash).is_some();
     if debit_sats == 0 {
         // Pure incoming deposit or mined coinbase reward.
         let cat = if is_coinbase {
@@ -1424,7 +1481,7 @@ fn summarize_wallet_tx(
             "receive"
         };
         for (vout, &(val, pkh)) in outputs.iter().enumerate() {
-            if let Some(entry) = by_hash.get(&pkh) {
+            if let Some(entry) = by_hash.get(&pkh).filter(|_| !recoverable(vout)) {
                 details.push(json!({
                     "address": entry.address,
                     "category": cat,
@@ -1459,6 +1516,9 @@ fn summarize_wallet_tx(
                         "vout": vout,
                         "fee": fee_neg,
                     }));
+                    if recoverable(vout) {
+                        continue;
+                    }
                     details.push(json!({
                         "address": entry.address,
                         "category": "receive",
@@ -1496,6 +1556,7 @@ fn flatten_tx_entries_for_list(
         let Some(dmap) = det.as_object() else {
             continue;
         };
+        let recoverable = dmap.get("category") == Some(&json!("recoverable"));
         let mut item = serde_json::Map::new();
         for (k, v) in dmap {
             item.insert(k.clone(), v.clone());
@@ -1512,13 +1573,13 @@ fn flatten_tx_entries_for_list(
                 item.insert("blocktime".to_string(), json!(btime));
                 item.insert("time".to_string(), json!(btime));
                 item.insert("timereceived".to_string(), json!(btime));
-                item.insert("trusted".to_string(), json!(true));
+                item.insert("trusted".to_string(), json!(!recoverable));
             }
             None => {
                 item.insert("confirmations".to_string(), json!(0));
                 item.insert("time".to_string(), json!(fallback_time));
                 item.insert("timereceived".to_string(), json!(fallback_time));
-                item.insert("trusted".to_string(), json!(summary.debit_sats > 0));
+                item.insert("trusted".to_string(), json!(summary.debit_sats > 0 && !recoverable));
             }
         }
         entries.push(Value::Object(item));
@@ -1572,8 +1633,10 @@ async fn rpc_gettransaction(
             summarize_wallet_tx(
                 is_coinbase_tx(&tx),
                 0,
+                None,
                 &inputs,
                 &outputs,
+                &recoveries_of(&tx),
                 &by_hash,
                 |op| {
                     if let Some(pouts) = mp_parents.get(&op.tx_hash) {
@@ -1634,8 +1697,10 @@ async fn rpc_gettransaction(
         let sum = summarize_wallet_tx(
             itx.is_coinbase,
             confs,
+            Some(itx.height),
             &itx.inputs,
             &itx.outputs,
+            &itx.recoveries,
             &by_hash,
             |op| {
                 cidx.txs
@@ -1747,8 +1812,10 @@ async fn rpc_listsinceblock(
                 let sum = summarize_wallet_tx(
                     itx.is_coinbase,
                     confs,
+                    Some(itx.height),
                     &itx.inputs,
                     &itx.outputs,
+                    &itx.recoveries,
                     &by_hash,
                     |op| {
                         cidx.txs
@@ -1788,8 +1855,10 @@ async fn rpc_listsinceblock(
             let sum = summarize_wallet_tx(
                 is_coinbase_tx(&tx),
                 0,
+                None,
                 &inputs,
                 &outputs,
+                &recoveries_of(&tx),
                 &by_hash,
                 |op| {
                     if let Some(ptx) = mp_map.get(&op.tx_hash) {
@@ -1864,8 +1933,10 @@ async fn rpc_listtransactions(
             let sum = summarize_wallet_tx(
                 itx.is_coinbase,
                 confs,
+                Some(itx.height),
                 &itx.inputs,
                 &itx.outputs,
+                &itx.recoveries,
                 &by_hash,
                 |op| {
                     cidx.txs
@@ -1903,8 +1974,10 @@ async fn rpc_listtransactions(
             let sum = summarize_wallet_tx(
                 is_coinbase_tx(&tx),
                 0,
+                None,
                 &inputs,
                 &outputs,
+                &recoveries_of(&tx),
                 &by_hash,
                 |op| {
                     if let Some(ptx) = mp_map.get(&op.tx_hash) {
@@ -2206,6 +2279,18 @@ async fn execute_wallet_payout(
         });
     }
 
+    let txid = sign_and_broadcast(ctx, &wallet_guard, inputs, outputs, signing_indices).await?;
+    Ok(json!(hex_encode(&txid)))
+}
+
+/// Signs each input with the wallet key at the index given for it.
+async fn sign_and_broadcast(
+    ctx: &BitcoindRpcContext,
+    wallet_guard: &WalletSecretGuard,
+    inputs: Vec<TxIn>,
+    outputs: Vec<TxOut>,
+    signing_indices: Vec<u32>,
+) -> Result<[u8; 32], RpcErr> {
     let mut unsigned_tx = Transaction {
         inputs,
         outputs,
@@ -2230,8 +2315,83 @@ async fn execute_wallet_payout(
     };
 
     unsigned_tx.witnesses = witnesses;
-    let txid = broadcast_verified_tx(ctx, unsigned_tx, true).await?;
-    Ok(json!(hex_encode(&txid)))
+    broadcast_verified_tx(ctx, unsigned_tx, true).await
+}
+
+/// Moves the coins somebody else could take back to the primary address, which
+/// makes them ordinary coins of this wallet. As many as fit in one transaction.
+async fn rpc_claimrecoverable(ctx: &BitcoindRpcContext, url_wallet: Option<&str>) -> RpcResult {
+    if is_node_in_ibd(&ctx.state) {
+        return Err(RpcErr::new(
+            RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            "Node is synchronizing blocks; payouts temporarily locked",
+        ));
+    }
+    let wname = resolve_wallet_name(ctx, url_wallet)?;
+    let w_lock = ctx.wallet_mutex(&wname);
+    let _op_guard = w_lock.lock().await;
+    let (wallet_guard, _pass) = load_unlocked_wallet(ctx, &wname).await?;
+    let (idx, by_hash, watched) = load_watched_maps(&ctx.state.datadir, &wname)?;
+    let (mempool_spent, _) = mempool_balance_overlay(ctx, &watched);
+
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    let _ = ctx
+        .state
+        .utxo_tx
+        .send(UtxoCommand::ListUnspent {
+            pubkey_hashes: watched,
+            current_height: ctx.state.storage.get_chain_list().len() as u64,
+            min_conf: 1,
+            max_conf: u64::MAX,
+            mempool_spent,
+            resp: resp_tx,
+        })
+        .await;
+    // Largest first. One that is worth less than its own input is left alone.
+    let input_fee = transfer_fee_io(2, 1) - transfer_fee_io(1, 1);
+    let mut claims = resp_rx.await.unwrap_or_default();
+    claims.retain(|item| {
+        item.record.output.value > input_fee
+            && item.record.output.is_recoverable_by_other(|h| by_hash.contains_key(h))
+    });
+    let most = (MAX_WALLET_TX_BYTES - TX_BASE_BYTES - TX_OUT_BYTES) / TX_IN_BYTES;
+    let remaining = claims.len().saturating_sub(most as usize);
+    claims.truncate(most as usize);
+
+    let total: u64 = claims.iter().map(|item| item.record.output.value).sum();
+    let fee = transfer_fee_io(claims.len() as u64, 1);
+    if claims.is_empty() || total < fee + DUST_LIMIT {
+        return Err(RpcErr::new(
+            RPC_WALLET_INSUFFICIENT_FUNDS,
+            "No recoverable outputs worth claiming",
+        ));
+    }
+
+    let mut inputs = Vec::with_capacity(claims.len());
+    let mut signing_indices = Vec::with_capacity(claims.len());
+    for item in &claims {
+        let entry = by_hash
+            .get(&item.record.output.public_key_hash)
+            .ok_or_else(|| RpcErr::new(RPC_WALLET_ERROR, "Missing HD index for selected UTXO"))?;
+        inputs.push(TxIn {
+            previous_output_hash: item.outpoint.tx_hash,
+            vout: item.outpoint.vout,
+        });
+        signing_indices.push(entry.index);
+    }
+    let outputs = vec![TxOut {
+        value: total - fee,
+        public_key_hash: idx.root_pubkey_hash,
+        recovery: None,
+    }];
+    let txid = sign_and_broadcast(ctx, &wallet_guard, inputs, outputs, signing_indices).await?;
+    Ok(json!({
+        "txid": hex_encode(&txid),
+        "amount": sats_to_btc_value(total - fee),
+        "fee": sats_to_btc_value(fee),
+        "claimed": claims.len(),
+        "remaining": remaining,
+    }))
 }
 
 async fn rpc_sendtoaddress(
@@ -2813,5 +2973,156 @@ mod bitcoind_compat_tests {
         .await;
         assert!(broadcasted["error"].is_null(), "sendrawtransaction failed: {broadcasted}");
         assert_eq!(broadcasted["result"].as_str().unwrap().len(), 64);
+    }
+
+    /// A sender can name its own key as the recovery key of what it sends. Those
+    /// coins must not look like a deposit until the wallet has moved them.
+    #[tokio::test]
+    async fn coins_the_sender_can_take_back_are_kept_apart_until_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap().to_string();
+        let storage = Arc::new(QuantumStorage::new(format!("{}/vault", datadir)));
+        let genesis = Block::genesis();
+        let (utxo_tx, utxo_rx) = tokio::sync::mpsc::channel(128);
+        UtxoActor::new(UtxoState::new(), utxo_rx).run();
+        let (p2p_tx, _p2p_rx) = tokio::sync::mpsc::channel(32);
+        let ctx = BitcoindRpcContext::new(super::super::RpcState {
+            port: 8000,
+            datadir,
+            mempool: Arc::new(Mutex::new(QuantumMempool::new())),
+            latest_block: Arc::new(Mutex::new(genesis.clone())),
+            utxo_tx,
+            p2p_tx,
+            storage,
+            explorer_enabled: false,
+        });
+        commit_test_block(&ctx, genesis.transactions.clone()).await;
+
+        let wallet = Some("shop");
+        rpc_call(&ctx, None, "createwallet", json!(["shop", false, false, "ShopVaultPass!2026"])).await;
+        let pkh_of = |address: &Value| {
+            let mut pkh = [0u8; 32];
+            pkh.copy_from_slice(&QuantumWallet::decode_qbtc_address(address.as_str().unwrap()).unwrap());
+            pkh
+        };
+        let deposit = rpc_call(&ctx, wallet, "getnewaddress", json!(["order_1"])).await["result"].clone();
+        let backup = rpc_call(&ctx, wallet, "getnewaddress", json!(["backup"])).await["result"].clone();
+        let (deposit_pkh, backup_pkh) = (pkh_of(&deposit), pkh_of(&backup));
+
+        let phrase = Mnemonic::from_entropy(&[0x55u8; 16]).unwrap().to_string();
+        let sender = QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+        let sender_pkh = QuantumWallet::pubkey_to_hash(&sender.public_key);
+        let coinbase = |n: u32, pkh: [u8; 32]| Transaction {
+            inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout: n }],
+            outputs: vec![TxOut { value: 50_0000_0000, public_key_hash: pkh, recovery: None }],
+            witnesses: vec![TxWitness { signature: vec![], public_key: vec![] }],
+        };
+        let funding = coinbase(1, sender_pkh);
+        let funding_id = funding.calculate_id();
+        commit_test_block(&ctx, vec![funding]).await;
+        for h in 2..=102 {
+            commit_test_block(&ctx, vec![coinbase(h, [0xEE; 32])]).await;
+        }
+
+        // 10 the sender can take back, 7 with a recovery key of the wallet itself, 5 plain.
+        let out = |value, recovery_hash: Option<[u8; 32]>| TxOut {
+            value,
+            public_key_hash: deposit_pkh,
+            recovery: recovery_hash.map(|recovery_hash| RecoveryInfo { recovery_hash, recovery_delay: 10 }),
+        };
+        let mut payment = Transaction {
+            inputs: vec![TxIn { previous_output_hash: funding_id, vout: 0 }],
+            outputs: vec![
+                out(10_0000_0000, Some(sender_pkh)),
+                out(7_0000_0000, Some(backup_pkh)),
+                out(5_0000_0000, None),
+                TxOut { value: 27_9990_0000, public_key_hash: sender_pkh, recovery: None },
+            ],
+            witnesses: vec![],
+        };
+        let payment_id = payment.calculate_id();
+        payment.witnesses = sender.sign_inputs_parallel(&payment_id, &[0]).unwrap();
+
+        // Unconfirmed, it is already kept out.
+        ctx.state.mempool.lock().unwrap().add_transaction(payment.clone(), 10_0000).unwrap();
+        assert_eq!(rpc_call(&ctx, wallet, "getunconfirmedbalance", json!([])).await["result"], json!(12.0));
+        assert_eq!(
+            rpc_call(&ctx, wallet, "getreceivedbyaddress", json!([deposit, 0])).await["result"],
+            json!(12.0)
+        );
+
+        let height = ctx.state.storage.get_chain_list().len() as u64;
+        commit_test_block(&ctx, vec![coinbase(103, [0xEE; 32]), payment]).await;
+
+        // Every way of asking for the balance gives the same answer.
+        for min_conf in [0, 1] {
+            let got = rpc_call(&ctx, wallet, "getbalance", json!(["*", min_conf])).await;
+            assert_eq!(got["result"], json!(12.0), "minconf {min_conf}");
+        }
+        commit_test_block(&ctx, vec![coinbase(104, [0xEE; 32])]).await;
+        assert_eq!(rpc_call(&ctx, wallet, "getbalance", json!(["*", 2])).await["result"], json!(12.0));
+        let mine = rpc_call(&ctx, wallet, "getbalances", json!([])).await["result"]["mine"].clone();
+        assert_eq!((&mine["trusted"], &mine["recoverable"]), (&json!(12.0), &json!(10.0)));
+        let info = rpc_call(&ctx, wallet, "getwalletinfo", json!([])).await["result"].clone();
+        assert_eq!((&info["balance"], &info["recoverable_balance"]), (&json!(12.0), &json!(10.0)));
+        assert_eq!(
+            rpc_call(&ctx, wallet, "getreceivedbyaddress", json!([deposit])).await["result"],
+            json!(12.0)
+        );
+        let received = rpc_call(&ctx, wallet, "listreceivedbyaddress", json!([])).await["result"].clone();
+        assert_eq!(received[0]["amount"], json!(12.0));
+
+        // listunspent still shows it, marked, with the height it can be taken from.
+        let unspent = rpc_call(&ctx, wallet, "listunspent", json!([])).await["result"].clone();
+        let unspent = unspent.as_array().unwrap();
+        let at = |vout: u64| unspent.iter().find(|u| u["vout"] == json!(vout)).unwrap();
+        assert_eq!(unspent.len(), 3);
+        assert_eq!((&at(0)["safe"], &at(0)["recoverable_by_other"]), (&json!(false), &json!(true)));
+        assert_eq!(
+            at(0)["recovery"]["spendable_from_height"],
+            json!(height + 10 + crate::utxo::RECOVERY_CHALLENGE_WINDOW)
+        );
+        assert_eq!((&at(1)["safe"], &at(1)["recoverable_by_other"]), (&json!(true), &json!(false)));
+        assert_eq!((&at(2)["safe"], at(2).get("recovery")), (&json!(true), None));
+
+        // The deposit scanners give it a category of its own.
+        for (method, params) in [("listtransactions", json!(["*", 50])), ("listsinceblock", json!([]))] {
+            let got = rpc_call(&ctx, wallet, method, params).await["result"].clone();
+            let list = got.get("transactions").unwrap_or(&got).as_array().unwrap().clone();
+            let sum = |category: &str| -> f64 {
+                list.iter()
+                    .filter(|t| t["category"] == json!(category))
+                    .map(|t| t["amount"].as_f64().unwrap())
+                    .sum()
+            };
+            assert_eq!((sum("receive"), sum("recoverable")), (12.0, 10.0), "{method}");
+        }
+        let detail = rpc_call(&ctx, wallet, "gettransaction", json!([hex_encode(&payment_id)])).await;
+        assert_eq!(detail["result"]["amount"], json!(12.0));
+
+        // Paying never picks it, though the wallet would have enough with it.
+        rpc_call(&ctx, wallet, "walletpassphrase", json!(["ShopVaultPass!2026", 60])).await;
+        let to = QuantumWallet::encode_qbtc_address(&[0xA1; 32]);
+        let refused = rpc_call(&ctx, wallet, "sendtoaddress", json!([to, "15.0"])).await;
+        assert_eq!(refused["error"]["code"], json!(RPC_WALLET_INSUFFICIENT_FUNDS));
+
+        // Claimed and confirmed, it is an ordinary coin.
+        let claim = rpc_call(&ctx, wallet, "qbtc_claimrecoverable", json!([])).await;
+        assert!(claim["error"].is_null(), "claim failed: {claim}");
+        assert_eq!(claim["result"]["claimed"], json!(1));
+        let claim_tx = {
+            let mp = ctx.state.mempool.lock().unwrap();
+            assert_eq!(mp.tx_pool.len(), 1);
+            mp.tx_pool.values().next().unwrap().tx.clone()
+        };
+        commit_test_block(&ctx, vec![coinbase(105, [0xEE; 32]), claim_tx]).await;
+        let mine = rpc_call(&ctx, wallet, "getbalances", json!([])).await["result"]["mine"].clone();
+        assert_eq!(mine["recoverable"], json!(0.0));
+        let trusted = mine["trusted"].as_f64().unwrap();
+        assert!(trusted > 21.99 && trusted < 22.0, "{trusted}");
+        let again = rpc_call(&ctx, wallet, "qbtc_claimrecoverable", json!([])).await;
+        assert_eq!(again["error"]["code"], json!(RPC_WALLET_INSUFFICIENT_FUNDS));
+        let paid = rpc_call(&ctx, wallet, "sendtoaddress", json!([to, "15.0"])).await;
+        assert!(paid["error"].is_null(), "{paid}");
     }
 }

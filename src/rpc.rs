@@ -83,6 +83,9 @@ pub struct BalanceResponse {
     pub unconfirmed_sats: u64, 
     pub pending_sats: u64,     
     pub locked_sats: u64,      
+    /// Received with a recovery key of somebody else, who can take the coins
+    /// back later. Not part of any other amount here.
+    pub recoverable_sats: u64,
     pub spendable_utxos: u64,
     /// Largest amount a single transfer can send after its own fee.
     pub max_send_sats: u64,
@@ -573,6 +576,7 @@ async fn get_tactical_balance(State(state): State<RpcState>, Json(req): Json<Bal
             unconfirmed_sats: 0,
             pending_sats: 0,      // Added missing field to satisfy Rust compiler
             locked_sats: 0,  // Added missing field to satisfy Rust compiler
+            recoverable_sats: 0,
             spendable_utxos: 0,
             max_send_sats: 0,
             max_send_fee_sats: u64::default(),
@@ -589,7 +593,8 @@ async fn get_tactical_balance(State(state): State<RpcState>, Json(req): Json<Bal
     }).await;
     
     // FIX: Removed the underscore from '_pending_sats' to actively receive the mempool pending balance.
-    let (mature_sats, pending_sats, locked_sats) = resp_rx.await.unwrap_or((0, 0, 0));
+    let (balance, pending_sats) = resp_rx.await.unwrap_or_default();
+    let (mature_sats, locked_sats) = (balance.mature, balance.locked);
 
     // Mirror execute_transfer's largest-first selection: asking for the whole
     // mature balance returns every spendable UTXO in that order. The best
@@ -631,6 +636,7 @@ async fn get_tactical_balance(State(state): State<RpcState>, Json(req): Json<Bal
         unconfirmed_sats: pending_sats + locked_sats, // Fallback
         pending_sats: pending_sats,
         locked_sats: locked_sats,
+        recoverable_sats: balance.recoverable,
         spendable_utxos,
         max_send_sats,
         max_send_fee_sats,
@@ -847,6 +853,9 @@ pub struct TxInputDetail {
 pub struct TxOutputDetail {
     pub value_sats: u64,
     pub address_hash: String,
+    /// Set when a second key can take the output later. See INTEGRATION.md.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -894,6 +903,7 @@ async fn get_block_by_height(State(state): State<RpcState>, Json(req): Json<Bloc
             let outputs_detail = tx.outputs.iter().map(|vout| TxOutputDetail {
                 value_sats: vout.value,
                 address_hash: vout.public_key_hash.iter().map(|b| format!("{:02x}", b)).collect(),
+                recovery: vout.recovery.as_ref().map(|r| bitcoind::recovery_to_json(r, Some(req.height))),
             }).collect();
 
             let witness_size = tx.witnesses.iter().map(|w| w.signature.len() + w.public_key.len()).sum();
