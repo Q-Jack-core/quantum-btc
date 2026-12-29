@@ -1094,6 +1094,7 @@ async fn api_submit_block(State(state): State<RpcState>, Json(req): Json<SubmitB
             // 5. Memory Pointer Updates.
             *state.latest_block.lock().unwrap_or_else(|e| e.into_inner()) = block.clone();
             state.mempool.lock().unwrap_or_else(|e| e.into_inner()).atomic_sweep(&block.transactions);
+            crate::l2::pool::reconcile(&state.utxo_tx, &state.mempool, current_height + 1).await;
 
             // 6. Network Broadcast via Gossipsub.
             let _ = state.p2p_tx.send(NetworkPayload::BlockAnnouncement(block.header.clone())).await;

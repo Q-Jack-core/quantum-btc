@@ -92,9 +92,9 @@ impl QuantumMempool {
         ((fee as u128 * 1_000_000) / weight.max(1) as u128) as u64
     }
 
-    // Phase 1: Bare-metal admission protocol.
-    // Enforces First-Seen-Safe rule. RBF is strictly prohibited.
-    pub fn add_transaction(&mut self, tx: Transaction, fee: u64) -> Result<(), MempoolError> {
+    /// The checks of `add_transaction` that change nothing, so that they can run
+    /// before anything expensive does.
+    pub fn would_admit(&self, tx: &Transaction, fee: u64) -> Result<(), MempoolError> {
         let tx_hash = tx.calculate_id();
 
         // L1 DEFENSE: Intercept zombie transactions to prevent memory rebounce.
@@ -130,6 +130,16 @@ impl QuantumMempool {
         if current_rate < crate::config::MIN_RELAY_FEE_RATE.saturating_mul(1_000_000) {
             return Err(MempoolError::FeeTooLow);
         }
+        Ok(())
+    }
+
+    // Phase 1: Bare-metal admission protocol.
+    // Enforces First-Seen-Safe rule. RBF is strictly prohibited.
+    pub fn add_transaction(&mut self, tx: Transaction, fee: u64) -> Result<(), MempoolError> {
+        self.would_admit(&tx, fee)?;
+        let tx_hash = tx.calculate_id();
+        let tx_weight = tx.get_weight();
+        let current_rate = Self::calculate_rate(fee, tx_weight);
 
         // O(1) Dynamic Eviction Protocol using BTreeSet
         while self.current_weight + tx_weight > Self::MAX_MEMPOOL_WEIGHT {
@@ -251,6 +261,8 @@ impl QuantumMempool {
     pub fn get_txs_for_mining(&self) -> Vec<Transaction> {
         let mut valid_txs = Vec::new();
         let mut block_spent_utxos = HashSet::new();
+        // Two L2 transactions can exclude each other without sharing an input.
+        let mut l2_slots = HashSet::new();
         let mut current_block_weight: u64 = 480; // Block header reserved weight (120 * 4)
         let mut current_block_sigops: usize = 0;
         // Weight alone is not enough: ML-DSA witnesses are counted at 1 WU/byte,
@@ -305,8 +317,12 @@ impl QuantumMempool {
                     }
                 }
 
+                let slot = crate::l2::slot(&entry.tx);
+                is_conflict |= slot.is_some_and(|s| l2_slots.contains(&s));
+
                 if is_conflict { continue; }
 
+                l2_slots.extend(slot);
                 current_block_weight += tx_weight;
                 current_block_sigops += tx_sigops;
                 current_block_size += tx_size;

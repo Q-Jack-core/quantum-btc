@@ -422,6 +422,13 @@ impl UtxoState {
             return Err("Layer-2 verification requires upgraded node implementation.");
         }
 
+        // Relay policy at every height: an output that only the L2 rules can
+        // spend is a loss to whoever makes it outside them, and from the
+        // activation on a block with one is invalid.
+        if tx.outputs.iter().any(crate::l2::is_custody) {
+            return Err("Policy: transaction creates an L2 custody output.");
+        }
+
         // Relay policy (mempool only): exactly one witness per input. Extra
         // witnesses are dead weight that nothing verifies.
         if !tx.is_well_formed() {
@@ -452,6 +459,10 @@ impl UtxoState {
 
             let record = self.unspent_outputs.get(&outpoint)
                 .ok_or("Attempted to spend non-existent UTXO.")?;
+
+            if crate::l2::is_custody(&record.output) {
+                return Err("Policy: only an L2 transaction can spend a custody output.");
+            }
 
             if record.is_coinbase {
                 let maturity_height = record.height.saturating_add(COINBASE_MATURITY);
@@ -504,6 +515,81 @@ impl UtxoState {
         Ok(input_sum - output_sum)
     }
     
+    /// Whether a witness spends an output, through its key or through a recovery
+    /// that has come due. `cached` says that the signatures were checked before,
+    /// which never covers who the output belongs to.
+    fn input_is_signed(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        tx_core_hash: &[u8; 32],
+        record: &UtxoRecord,
+        height: u64,
+        cached: bool,
+    ) -> bool {
+        let owner_ok = tx.witnesses.get(i)
+            .map(|w| Self::witness_key_matches_owner(w, &record.output))
+            .unwrap_or(false);
+        if owner_ok && (cached || tx.verify_witness(i, tx_core_hash)) {
+            return true;
+        }
+        let Some(recovery) = &record.output.recovery else { return false };
+        let activation_height = record.height
+            .saturating_add(recovery.recovery_delay)
+            .saturating_add(RECOVERY_CHALLENGE_WINDOW);
+        height >= activation_height && self.verify_recovery_reveal(tx, i, &recovery.recovery_hash)
+    }
+
+    /// Checks an L2 transaction for the block at `height`, on its own, and
+    /// returns its fee. With `crypto` off, signatures and proofs are taken as
+    /// checked, so what remains is cheap: whether the transaction fits the chain.
+    pub fn validate_l2(
+        &self,
+        tx: &Transaction,
+        height: u64,
+        l2_height: u64,
+        crypto: bool,
+    ) -> Result<u64, &'static str> {
+        if height < l2_height {
+            return Err("L2: not active yet.");
+        }
+        let mut seen = HashSet::new();
+        let mut spent = Vec::with_capacity(tx.inputs.len());
+        let mut input_sum = 0u64;
+        for input in &tx.inputs {
+            let op = OutPoint { tx_hash: input.previous_output_hash, vout: input.vout };
+            if !seen.insert(op.clone()) {
+                return Err("Consensus Violation: Duplicate inputs detected within the same transaction.");
+            }
+            let record = self.unspent_outputs.get(&op).ok_or("Attempted to spend non-existent UTXO.")?;
+            if record.is_coinbase && height < record.height.saturating_add(COINBASE_MATURITY) {
+                return Err("Consensus Violation: Attempted to spend immature coinbase UTXO.");
+            }
+            input_sum = checked_money_add(input_sum, record.output.value)?;
+            spent.push((op, record.clone()));
+        }
+        let output_sum = checked_output_sum(&tx.outputs)?;
+        if input_sum < output_sum { return Err("Transaction outputs exceed inputs."); }
+
+        let id = tx.calculate_id();
+        let mut work = self.l2.begin_block(height);
+        let checked = crate::l2::rules::check(tx, id, &spent, height, l2_height, &mut work)?;
+        if checked.refund_pkh.is_some() {
+            checked.redirect_refund(&mut spent[0].1);
+        }
+        // Whose key has to sign depends on the chain, so that is checked even
+        // where the signature itself is not.
+        for (i, (_, record)) in spent.iter().enumerate().skip(checked.custody_inputs) {
+            if !self.input_is_signed(tx, i, &id, record, height, !crypto) {
+                return Err("Consensus Violation: Invalid ML-DSA-65 signature detected.");
+            }
+        }
+        if let Some(claim) = checked.claim.filter(|_| crypto) {
+            claim.verify()?;
+        }
+        Ok(input_sum - output_sum)
+    }
+
     fn witness_key_matches_owner(witness: &TxWitness, output: &TxOut) -> bool {
         use sha2::{Digest, Sha256};
         if witness.public_key.is_empty() {
@@ -638,14 +724,15 @@ impl UtxoState {
                     // The rules release custody inputs, and the claim proves
                     // them. Every other input is signed for as usual.
                     signature_tasks.drain(first_task..first_task + checked.custody_inputs);
-                    if let Some(refund_pkh) = checked.refund_pkh {
-                        // Signed by the key the ticket named. The ticket's own
-                        // recovery field is a commitment and not a key.
-                        let ticket = &mut signature_tasks[first_task].4.output;
-                        ticket.public_key_hash = refund_pkh;
-                        ticket.recovery = None;
+                    if checked.refund_pkh.is_some() {
+                        checked.redirect_refund(&mut signature_tasks[first_task].4);
                     }
-                    l2_claims.extend(checked.claim);
+                    // A transaction in the cache had its proofs checked with
+                    // its signatures. What depends on the chain was just
+                    // checked again.
+                    if !(cache_active && self.verified_tx_cache.contains(&tx_witness_hash)) {
+                        l2_claims.extend(checked.claim);
+                    }
                 }
 
                 let output_sum = checked_output_sum(&tx.outputs)?;
@@ -685,27 +772,11 @@ impl UtxoState {
         // Executes heavy ML-DSA-65 matrices on all CPU cores simultaneously.
         use rayon::prelude::*;
         let all_signatures_valid = signature_tasks.par_iter().all(|(tx, i, tx_core_hash, tx_witness_hash, record)| {
-            let owner_ok = tx.witnesses.get(*i)
-                .map(|w| Self::witness_key_matches_owner(w, &record.output))
-                .unwrap_or(false);
             if tx.witnesses.is_empty() {
-                is_historical
-            } else if owner_ok && cache_active && self.verified_tx_cache.contains(tx_witness_hash) {
-                true
-            } else {
-                let is_primary = owner_ok && tx.verify_witness(*i, tx_core_hash);
-                if !is_primary {
-                    if let Some(recovery) = &record.output.recovery {
-                        let activation_height = record.height
-                            .saturating_add(recovery.recovery_delay)
-                            .saturating_add(RECOVERY_CHALLENGE_WINDOW);
-                        if height < activation_height { return false; }
-                        return self.verify_recovery_reveal(tx, *i, &recovery.recovery_hash);
-                    }
-                    return false;
-                }
-                true
+                return is_historical;
             }
+            let cached = cache_active && self.verified_tx_cache.contains(tx_witness_hash);
+            self.input_is_signed(tx, *i, tx_core_hash, record, height, cached)
         });
 
         if !all_signatures_valid {
@@ -833,6 +904,23 @@ pub enum UtxoCommand {
     GetSnapshot {
         resp: oneshot::Sender<UtxoState>,
     },
+    /// Whether an L2 transaction fits the chain at a height, and its fee. Checks
+    /// neither signatures nor proofs, which the caller does outside the actor.
+    CheckL2 {
+        tx: Transaction,
+        height: u64,
+        resp: oneshot::Sender<Result<u64, &'static str>>,
+    },
+    /// Which of these L2 transactions no longer fit the chain at a height.
+    ReconcileL2 {
+        txs: Vec<Transaction>,
+        height: u64,
+        resp: oneshot::Sender<Vec<[u8; 32]>>,
+    },
+    /// The L2 state and the value of its pool.
+    GetL2 {
+        resp: oneshot::Sender<(L2State, u64)>,
+    },
     //  Topology-Aware Async Snapshot Reconciliation
     ReconcileMempool {
         snapshot: Vec<([u8; 32], Vec<TxIn>, Vec<TxOut>)>,
@@ -844,11 +932,18 @@ pub enum UtxoCommand {
 pub struct UtxoActor {
     state: UtxoState,
     receiver: mpsc::Receiver<UtxoCommand>,
+    /// Height the L2 rules apply from.
+    l2_height: u64,
 }
 
 impl UtxoActor {
     pub fn new(state: UtxoState, receiver: mpsc::Receiver<UtxoCommand>) -> Self {
-        Self { state, receiver }
+        Self::with_l2_height(state, receiver, crate::config::L2_ACTIVATION_HEIGHT)
+    }
+
+    /// An actor whose L2 starts at another height, for tests.
+    pub(crate) fn with_l2_height(state: UtxoState, receiver: mpsc::Receiver<UtxoCommand>, l2_height: u64) -> Self {
+        Self { state, receiver, l2_height }
     }
 
     /// Spawns the Actor loop on a dedicated blocking thread to prevent Tokio starvation.
@@ -866,7 +961,11 @@ impl UtxoActor {
                             temporary_cache = true;
                         }
 
-                        let validation_result = self.state.validate_transaction(&tx, current_height, false);
+                        let validation_result = if crate::l2::is_l2(&tx) {
+                            self.state.validate_l2(&tx, current_height, self.l2_height, !crypto_pre_verified)
+                        } else {
+                            self.state.validate_transaction(&tx, current_height, false)
+                        };
                         
                         if validation_result.is_ok() {
                             //  Q-SigCache stores validated WTXID to bypass future block-level ML-DSA-65 checks.
@@ -881,7 +980,13 @@ impl UtxoActor {
                         let _ = resp.send(validation_result);
                     }
                     UtxoCommand::ApplyBlock { block, height, is_historical, resp } => {
-                        let _ = resp.send(self.state.process_block(&block, height, is_historical));
+                        let _ = resp.send(self.state.process_block_with(
+                            &block,
+                            height,
+                            is_historical,
+                            height >= crate::config::UNIQUE_OUTPUTS_HEIGHT,
+                            self.l2_height,
+                        ));
                     }
                     UtxoCommand::DisconnectBlock { undo_log, resp } => {
                         let _ = resp.send(self.state.disconnect_block(&undo_log));
@@ -906,6 +1011,23 @@ impl UtxoActor {
                     }
                     UtxoCommand::GetSnapshot { resp } => {
                         let _ = resp.send(self.state.clone());
+                    }
+                    UtxoCommand::CheckL2 { tx, height, resp } => {
+                        let _ = resp.send(self.state.validate_l2(&tx, height, self.l2_height, false));
+                    }
+                    UtxoCommand::ReconcileL2 { txs, height, resp } => {
+                        let stale = txs
+                            .iter()
+                            .filter(|tx| self.state.validate_l2(tx, height, self.l2_height, false).is_err())
+                            .map(|tx| tx.calculate_id())
+                            .collect();
+                        let _ = resp.send(stale);
+                    }
+                    UtxoCommand::GetL2 { resp } => {
+                        let pool = self.state.l2.meta.as_ref()
+                            .and_then(|m| self.state.unspent_outputs.get(&m.pool))
+                            .map_or(0, |r| r.output.value);
+                        let _ = resp.send((self.state.l2.clone(), pool));
                     }
                     UtxoCommand::ReconcileMempool { snapshot, resp } => {
                         // Memory sandbox for topological inference
@@ -996,6 +1118,29 @@ mod validation_tests {
         assert!(checked_output_sum(&[out(MAX_MONEY), out(1)]).is_err());
         assert!(checked_output_sum(&[out(u64::MAX), out(2)]).is_err());
         assert_eq!(checked_output_sum(&[out(10), out(20)]), Ok(30));
+    }
+
+    /// At any height, so that nobody loses money to one before the L2 starts.
+    #[test]
+    fn mempool_refuses_custody_outside_the_l2() {
+        let op = OutPoint { tx_hash: [5; 32], vout: 0 };
+        let w = TxWitness { signature: vec![1; 16], public_key: vec![2; 16] };
+        let mut tx = Transaction {
+            inputs: vec![TxIn { previous_output_hash: op.tx_hash, vout: 0 }],
+            outputs: vec![TxOut { public_key_hash: crate::l2::TICKET_PKH, ..out(500) }],
+            witnesses: vec![w],
+        };
+        let record = |public_key_hash| UtxoRecord {
+            output: TxOut { public_key_hash, ..out(1_000) },
+            height: 1,
+            is_coinbase: false,
+        };
+        let mut state = UtxoState::new();
+        state.unspent_outputs.insert(op.clone(), record([9; 32]));
+        assert!(state.validate_transaction(&tx, 100, false).unwrap_err().contains("creates an L2 custody"));
+        tx.outputs = vec![out(500)];
+        state.unspent_outputs.insert(op, record(crate::l2::POOL_PKH));
+        assert!(state.validate_transaction(&tx, 100, false).unwrap_err().contains("spend a custody"));
     }
 
     #[test]

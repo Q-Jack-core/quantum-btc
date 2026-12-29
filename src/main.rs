@@ -855,6 +855,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         safe_lock!(mempool_worker).atomic_sweep(&incoming_block.transactions);
+                        quantum_btc::l2::pool::reconcile_blocking(
+                            &utxo_tx_worker,
+                            &mempool_worker,
+                            incoming_height + 1,
+                        );
 
                         //  Broadcast AFTER physical write completes (Main Path).
                         // Ensures normal blocks mined locally are announced to the global network.
@@ -972,6 +977,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         if cascade_count > 0 {
+                            quantum_btc::l2::pool::reconcile_blocking(
+                                &utxo_tx_worker,
+                                &mempool_worker,
+                                storage_worker.get_chain_list().len() as u64,
+                            );
                             // UTXO state already atomically flushed per recovered orphan.
                             println!(
                                 "[INFO] Sync: Reassembled {} orphan blocks via atomic pipeline.",
@@ -1085,6 +1095,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         safe_lock!(mempool_worker).atomic_sweep(&incoming_block.transactions);
+                        quantum_btc::l2::pool::reconcile_blocking(
+                            &utxo_tx_worker,
+                            &mempool_worker,
+                            incoming_height + 1,
+                        );
 
                         //  Broadcast AFTER physical write completes.
                         // Ensures remote nodes will find the block in RocksDB when they ask for it.
@@ -3080,6 +3095,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     let p2p_tx_worker = p2p_tx.clone();
 
                                                     network_tasks.spawn(async move {
+                                                        // An L2 transaction leaves some inputs unsigned, so it has a path of its own.
+                                                        if quantum_btc::l2::is_l2(&tx) {
+                                                            use quantum_btc::l2::pool::{admit, Refusal};
+                                                            let next_height = || storage_worker.get_chain_list().len() as u64;
+                                                            let offense = match admit(&utxo_tx_worker, &mempool_worker, next_height, tx).await {
+                                                                Ok(fee) => {
+                                                                    tracing::info!("[INFO] Mempool: Pulled L2 transaction validated and admitted with fee {}.", fee);
+                                                                    let _ = p2p_tx_worker.send(crate::network::NetworkPayload::TransactionInv(tx_hash)).await;
+                                                                    return;
+                                                                }
+                                                                Err(Refusal::Malformed(e)) => { tracing::warn!("[WARN] Security: {}", e); NetworkOffense::MalformedData }
+                                                                Err(Refusal::Invalid(e)) => { tracing::warn!("[WARN] Security: {}", e); NetworkOffense::InvalidSignature }
+                                                                Err(e) => { tracing::debug!("[DEBUG] Mempool: L2 transaction dropped: {}", e); return; }
+                                                            };
+                                                            if let Ok(peer_id) = responder.parse::<libp2p::PeerId>() {
+                                                                if safe_lock!(reputation_worker).report_offense(&peer_id, offense) {
+                                                                    let _ = swarm_cmd_tx_worker.send(SwarmCommand::BanAndDisconnect(peer_id)).await;
+                                                                }
+                                                            }
+                                                            return;
+                                                        }
+
                                                         //  FIX: Offload heavy ML-DSA-65 crypto verification to Tokio blocking thread
                                                         let tx_for_crypto = tx.clone();
                                                         let tx_hash_for_crypto = tx_hash;
@@ -3555,6 +3592,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     // Step 6: Finalize switch to superior chain.
                                                     if reorg_success {
                                                             progress_made = true;
+                                                            quantum_btc::l2::pool::reconcile_blocking(
+                                                                &utxo_tx_worker_clone,
+                                                                &mempool_clone,
+                                                                storage_clone.get_chain_list().len() as u64,
+                                                            );
                                                         //  FIX: Topology-Aware Async Snapshot Reconciliation
                                                         /*  Mempool Poisoning Defense.
                                                            If the Reorg is deeper than 10 blocks, Coinbase maturities and physical UTXO

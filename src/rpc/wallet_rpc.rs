@@ -2401,10 +2401,23 @@ async fn rpc_signrawtransactionwithwallet(
     let mut input_signing_plan: Vec<Option<u32>> = Vec::with_capacity(outpoints.len());
     let mut errors = Vec::new();
 
+    // The L2 rules release most custody outputs, so there is nothing to sign. A
+    // refund is signed with the key its ticket names.
+    let refund_key = crate::l2::refund_key(&tx);
+    let mut unsigned: HashSet<usize> = HashSet::new();
+
     for (i, op) in outpoints.iter().enumerate() {
-        let pkh_opt = prev_override
+        let custody = utxo_map.get(op).is_some_and(|r| crate::l2::is_custody(&r.output));
+        if custody && crate::l2::is_l2(&tx) && refund_key.is_none() {
+            unsigned.insert(i);
+            input_signing_plan.push(None);
+            continue;
+        }
+        let pkh_opt = refund_key
+            .filter(|_| custody)
+            .or_else(|| prev_override
             .get(op)
-            .copied()
+            .copied())
             .or_else(|| utxo_map.get(op).map(|r| r.output.public_key_hash))
             .or_else(|| {
                 let mp = ctx.state.mempool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2455,7 +2468,8 @@ async fn rpc_signrawtransactionwithwallet(
         .map_err(|e| RpcErr::new(RPC_WALLET_ERROR, e))?
     };
 
-    if tx.witnesses.len() != tx.inputs.len() {
+    // The envelope of an L2 transaction is a witness more than there are inputs.
+    if tx.witnesses.len() != tx.inputs.len() && !crate::l2::is_l2(&tx) {
         tx.witnesses
             .resize(tx.inputs.len(), TxWitness { signature: vec![], public_key: vec![] });
     }
@@ -2465,7 +2479,7 @@ async fn rpc_signrawtransactionwithwallet(
         }
     }
 
-    let complete = (0..tx.inputs.len()).all(|i| {
+    let complete = (0..tx.inputs.len()).filter(|i| !unsigned.contains(i)).all(|i| {
         tx.witnesses
             .get(i)
             .map(|w| !w.signature.is_empty() && tx.verify_witness(i, &core_hash))
@@ -2564,6 +2578,116 @@ mod bitcoind_compat_tests {
         assert!(parse_amount_to_sats(&json!("-1.0")).is_err());
         assert!(parse_amount_to_sats(&json!("0.123456789")).is_err());
         assert!(parse_amount_to_sats(&json!("21000001")).is_err());
+    }
+
+    /// Start an L2, deposit from the node's wallet and take the deposit back, all
+    /// over RPC.
+    #[tokio::test]
+    async fn l2_transactions_are_built_signed_and_sent_over_rpc() {
+        use crate::l2::testkit::{self, First};
+        use crate::l2::{Destination, Kind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap().to_string();
+        let storage = Arc::new(QuantumStorage::new(format!("{}/vault", datadir)));
+        let genesis = Block::genesis();
+        let operator = testkit::key(1);
+        let mut chain = testkit::Chain::new();
+        let mut start = testkit::genesis(&mut chain, &operator);
+
+        let (utxo_tx, utxo_rx) = tokio::sync::mpsc::channel(128);
+        UtxoActor::with_l2_height(chain.state.clone(), utxo_rx, 1).run();
+        let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::channel(32);
+        let ctx = BitcoindRpcContext::new(super::super::RpcState {
+            port: 8000,
+            datadir,
+            mempool: Arc::new(Mutex::new(QuantumMempool::new())),
+            latest_block: Arc::new(Mutex::new(genesis.clone())),
+            utxo_tx,
+            p2p_tx,
+            storage,
+            explorer_enabled: false,
+        });
+        commit_test_block(&ctx, genesis.transactions.clone()).await;
+        let coinbase = |height: u32| Transaction {
+            inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout: height }],
+            outputs: vec![TxOut { value: 1, public_key_hash: [0xEE; 32], recovery: None }],
+            witnesses: vec![],
+        };
+        let hex = |tx: &Transaction| encode_raw_tx_hex(tx).map_err(|e| e.message).unwrap();
+
+        rpc_call(&ctx, None, "createwallet", json!(["l2", false, false, "L2VaultPass!2026"])).await;
+        rpc_call(&ctx, Some("l2"), "walletpassphrase", json!(["L2VaultPass!2026", 600])).await;
+        let address = rpc_call(&ctx, Some("l2"), "getnewaddress", json!(["l2"])).await["result"].clone();
+        let mut mine = [0u8; 32];
+        mine.copy_from_slice(&QuantumWallet::decode_qbtc_address(address.as_str().unwrap()).unwrap()[..32]);
+
+        // The pool starts at zero, which is dust anywhere else.
+        start.rest = vec![TxOut { value: 9_900_000, public_key_hash: mine, recovery: None }];
+        let start = start.build();
+        let info = rpc_call(&ctx, None, "getl2info", json!([])).await["result"].clone();
+        assert_eq!(info["started"], json!(false));
+        let sent = rpc_call(&ctx, None, "sendrawtransaction", json!([hex(&start)])).await;
+        assert_eq!(sent["result"], json!(hex_encode(&start.calculate_id())), "{sent}");
+        assert!(matches!(p2p_rx.recv().await, Some(crate::network::NetworkPayload::TransactionInv(_))));
+        let block = ctx.state.mempool.lock().unwrap().get_txs_for_mining();
+        assert_eq!(block.len(), 1);
+        commit_test_block(&ctx, [vec![coinbase(1)], block].concat()).await;
+        let info = rpc_call(&ctx, None, "getl2info", json!([])).await["result"].clone();
+        assert_eq!((&info["started"], &info["next_index"], &info["batch_no"]), (&json!(true), &json!(1), &json!(0)));
+        assert_eq!(info["pool"]["txid"], json!(hex_encode(&start.calculate_id())));
+
+        // A deposit, signed by the wallet. The envelope survives the signing.
+        let owner = testkit::Key { public: vec![], secret: vec![], hash: mine };
+        let mut deposit = testkit::deposit(&mut chain, &owner, Destination::Existing { index: 0 }, 5_000_000, 4);
+        deposit.inputs = vec![(testkit::op(&start, 1), None)];
+        deposit.rest[0].value = 4_800_000;
+        let sign = |tx: Transaction| {
+            let ctx = &ctx;
+            async move { rpc_call(ctx, Some("l2"), "signrawtransactionwithwallet", json!([hex(&tx)])).await["result"].clone() }
+        };
+        let signed = sign(deposit.build()).await;
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        let decoded = rpc_call(&ctx, None, "decoderawtransaction", json!([signed["hex"]])).await["result"].clone();
+        assert_eq!(decoded["l2"]["kind"], json!("deposit"));
+        let sent = rpc_call(&ctx, None, "sendrawtransaction", json!([signed["hex"]])).await;
+        assert!(sent["error"].is_null(), "{sent}");
+        let block = ctx.state.mempool.lock().unwrap().get_txs_for_mining();
+        let ticket = testkit::op(&block[0], 0);
+        commit_test_block(&ctx, [vec![coinbase(2)], block].concat()).await;
+
+        // The refund is signed with the key the ticket names, and waits for it to
+        // expire.
+        let refund = testkit::Draft {
+            inputs: vec![(ticket, None)],
+            first: First::None,
+            rest: vec![TxOut { value: 4_900_000, public_key_hash: mine, recovery: None }],
+            envelope: testkit::envelope(Kind::Refund, 0, testkit::shown(&deposit).to_preimage()),
+        };
+        let signed = sign(refund.build()).await;
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        let early = rpc_call(&ctx, None, "sendrawtransaction", json!([signed["hex"]])).await;
+        assert!(early["error"]["message"].as_str().unwrap().contains("can still be swept"), "{early}");
+        for height in 3..=4 {
+            commit_test_block(&ctx, vec![coinbase(height)]).await;
+        }
+        let sent = rpc_call(&ctx, None, "sendrawtransaction", json!([signed["hex"]])).await;
+        assert!(sent["error"].is_null(), "{sent}");
+
+        // A batch signs nothing for the pool, so it is complete with one input
+        // that carries no signature.
+        let pool = testkit::op(&start, 0);
+        let batch = testkit::Draft {
+            inputs: vec![(pool, None)],
+            first: First::None,
+            rest: vec![TxOut { value: 600, public_key_hash: mine, recovery: None }],
+            envelope: testkit::envelope(Kind::Batch, 0, vec![0; 37]),
+        };
+        assert_eq!(sign(batch.build()).await["complete"], json!(true));
+
+        let claimed = rpc_call(&ctx, None, "getl2claimed", json!([[0, 5]])).await;
+        assert_eq!(claimed["result"], json!([false, false]));
+        assert!(!rpc_call(&ctx, None, "getl2claimed", json!([[1u64 << 30]])).await["error"].is_null());
     }
 
     #[tokio::test]
