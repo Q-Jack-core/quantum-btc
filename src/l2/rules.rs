@@ -85,8 +85,9 @@ pub fn check(
         created: OutPoint { tx_hash: txid, vout: 0 },
     };
     // Bytes that mean nothing would only be there to vary the envelope.
-    if envelope.kind != Kind::Batch && !envelope.data.is_empty() {
-        return Err("L2: only a batch publishes data.");
+    // What a batch publishes is in its payload, where the proofs hold it.
+    if !envelope.data.is_empty() {
+        return Err("L2: the envelope's data field is not used.");
     }
     if !matches!(envelope.kind, Kind::Force | Kind::Exodus) && envelope.log_height != 0 {
         return Err("L2: this kind has no proof height.");
@@ -238,7 +239,17 @@ impl Context<'_> {
         let (mut deposits, mut openings, mut exits) =
             (VecDeque::new(), VecDeque::new(), VecDeque::new());
         for segment in &batch.segments {
-            let Step::Updates { kind, records, .. } = &segment.step else { continue };
+            let (kind, records) = match &segment.step {
+                Step::Updates { kind, records, .. } => (kind, records),
+                Step::Transfers { list, .. } => {
+                    // As for a deposit below: money sent to an index nobody
+                    // opened would block every opening from then on.
+                    if list.iter().any(|e| e.sender.max(e.recipient) >= next_index) {
+                        return Err("L2: transfer with an account that does not exist.");
+                    }
+                    continue;
+                }
+            };
             for record in records {
                 match kind {
                     // A credit to an account nobody opened would leave a leaf
@@ -663,7 +674,7 @@ mod tests {
                 frozen: false,
             },
             rest,
-            envelope: Envelope { data: vec![1, 2, 3], ..envelope(Kind::Batch, 0, batch.to_payload()) },
+            envelope: envelope(Kind::Batch, 0, batch.to_payload()),
         }
     }
 
@@ -722,7 +733,7 @@ mod tests {
         let g = genesis(&mut chain, &operator);
         chain.refused_at(START - 1, &[edit(&g, |d| d.inputs[0].0.vout = 8)], "non-existent");
         chain.refused(&[edit(&g, |d| d.envelope.log_height = 6)], "no proof height");
-        chain.refused(&[edit(&g, |d| d.envelope.data = vec![1])], "only a batch publishes data");
+        chain.refused(&[edit(&g, |d| d.envelope.data = vec![1])], "data field is not used");
         chain.refused(&[edit(&g, |d| d.envelope.payload[..32].fill(0))], "needs an owner");
         chain.refused(&[edit(&g, |d| d.envelope.payload.truncate(63))], "wrong length");
         chain.refused(&[edit(&g, |d| d.envelope.payload[0] ^= 1)], "not what the rules require");
@@ -869,9 +880,20 @@ mod tests {
         chain.refused(&[edit(&all, |d| d.rest[2].public_key_hash = thief.hash)], "does not verify");
         chain.refused(&[edit(&all, |d| d.rest[2].value += 1)], "exceed inputs");
         chain.refused(&[edit_batch(&all, |b| {
-            let Step::Transfers { total_fees, .. } = &mut b.segments[1].step else { unreachable!() };
-            *total_fees = 4_000_000;
+            let Step::Transfers { list, .. } = &mut b.segments[1].step else { unreachable!() };
+            list[0].fee = 4_000_000;
         })], "cannot cover");
+        // The list is what anyone rebuilds the state from, so it has to be true.
+        let edit_transfer = |change: &dyn Fn(&mut crate::l2::proof::Entry)| {
+            edit_batch(&all, |b| {
+                let Step::Transfers { list, .. } = &mut b.segments[1].step else { unreachable!() };
+                change(&mut list[0]);
+            })
+        };
+        chain.refused(&[edit_transfer(&|e| e.recipient = 0)], "does not verify");
+        chain.refused(&[edit_transfer(&|e| e.amount += 1)], "does not verify");
+        chain.refused(&[edit_transfer(&|e| e.recipient = 3)], "an account that does not exist");
+        chain.refused(&[edit_transfer(&|e| e.sender = 3)], "an account that does not exist");
         chain.refused(&[edit_batch(&all, |b| {
             let Step::Updates { records, .. } = &mut b.segments[2].step else { unreachable!() };
             records[0].old_counter = 1;

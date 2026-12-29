@@ -82,7 +82,7 @@ pub struct Envelope {
     /// Logarithm of the trace height of the proof, where the kind has one.
     pub log_height: u8,
     pub payload: Vec<u8>,
-    /// Published so that anyone can rebuild the L2 state.
+    /// Not used, and empty in every valid transaction.
     pub data: Vec<u8>,
 }
 

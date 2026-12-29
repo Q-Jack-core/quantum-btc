@@ -8,6 +8,7 @@
 
 pub use qbtc_l2_merkle_air::batch::{Segment, Step};
 pub use qbtc_l2_merkle_air::multi::{Kind as UpdateKind, Record};
+pub use qbtc_l2_merkle_air::transfer::Entry;
 pub use qbtc_l2_merkle_air::verifier::ExitRecord;
 
 use super::{Ticket, FORCE_PREIMAGE_LEN};
@@ -233,7 +234,15 @@ impl Batch {
             out.extend_from_slice(&[tag, height.trailing_zeros() as u8]);
             out.extend_from_slice(&digest_to_bytes(&seg.new_root));
             match &seg.step {
-                Step::Transfers { total_fees, .. } => out.extend_from_slice(&total_fees.to_le_bytes()),
+                Step::Transfers { list, .. } => {
+                    out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                    for e in list {
+                        out.extend_from_slice(&e.sender.to_le_bytes());
+                        out.extend_from_slice(&e.recipient.to_le_bytes());
+                        out.extend_from_slice(&e.amount.to_le_bytes());
+                        out.extend_from_slice(&e.fee.to_le_bytes());
+                    }
+                }
                 Step::Updates { kind, records, .. } => {
                     out.extend_from_slice(&(records.len() as u32).to_le_bytes());
                     for r in records {
@@ -281,7 +290,7 @@ impl Batch {
             let height = 1usize.checked_shl(log_height.into()).ok_or("L2: no such proof height.")?;
             let new_root = digest_from_bytes(&r.array()?).ok_or(BAD_ROOT)?;
             let step = match tag {
-                TRANSFERS => Step::Transfers { height, total_fees: r.u64()? },
+                TRANSFERS => Step::Transfers { height, list: read_transfers(&mut r)? },
                 _ => read_updates(&mut r, tag, height)?,
             };
             segments.push(Segment { step, old_root: at, new_root, proof: r.proof()? });
@@ -308,7 +317,9 @@ impl Batch {
         let mut effects = Effects { new_root, deposits: 0, exits: 0, fees: 0 };
         for seg in &self.segments {
             let (total, amounts): (_, Vec<u64>) = match &seg.step {
-                Step::Transfers { total_fees, .. } => (&mut effects.fees, vec![*total_fees]),
+                Step::Transfers { list, .. } => {
+                    (&mut effects.fees, list.iter().map(|e| e.fee).collect())
+                }
                 Step::Updates { kind: UpdateKind::LiveExit, records, .. } => {
                     (&mut effects.exits, records.iter().map(|r| r.amount).collect())
                 }
@@ -336,6 +347,14 @@ impl Batch {
         }
         Ok(())
     }
+}
+
+fn read_transfers(r: &mut Reader) -> Result<Vec<Entry>, &'static str> {
+    r.entries(24)?
+        .map(|mut r| {
+            Ok(Entry { sender: r.u32()?, recipient: r.u32()?, amount: r.u64()?, fee: r.u64()? })
+        })
+        .collect()
 }
 
 fn read_updates(r: &mut Reader, tag: u8, height: usize) -> Result<Step, &'static str> {

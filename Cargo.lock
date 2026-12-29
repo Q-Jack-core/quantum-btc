@@ -3270,7 +3270,7 @@ dependencies = [
 [[package]]
 name = "qbtc-l2-merkle-air"
 version = "0.1.0"
-source = "git+https://github.com/kaito-zero/qbtc-l2-prover?rev=3c43840c4553a468d4392552fcdb02b312c81764#3c43840c4553a468d4392552fcdb02b312c81764"
+source = "git+https://github.com/kaito-zero/qbtc-l2-prover?rev=fbec367ca41a03bddcfaa2aa9f7d3dd7ac2e02ea#fbec367ca41a03bddcfaa2aa9f7d3dd7ac2e02ea"
 dependencies = [
  "p3-air",
  "p3-blake3",
@@ -3293,7 +3293,7 @@ dependencies = [
 [[package]]
 name = "qbtc-l2-state"
 version = "0.1.0"
-source = "git+https://github.com/kaito-zero/qbtc-l2-prover?rev=3c43840c4553a468d4392552fcdb02b312c81764#3c43840c4553a468d4392552fcdb02b312c81764"
+source = "git+https://github.com/kaito-zero/qbtc-l2-prover?rev=fbec367ca41a03bddcfaa2aa9f7d3dd7ac2e02ea#fbec367ca41a03bddcfaa2aa9f7d3dd7ac2e02ea"
 dependencies = [
  "p3-field",
  "p3-mersenne-31",

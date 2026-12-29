@@ -80,7 +80,7 @@ lazy_static = "1.5.0"
 # The L2 proof verifier. Pinned, because which proofs pass is consensus.
 [dependencies.qbtc-l2-merkle-air]
 git = "https://github.com/kaito-zero/qbtc-l2-prover"
-rev = "3c43840c4553a468d4392552fcdb02b312c81764"
+rev = "fbec367ca41a03bddcfaa2aa9f7d3dd7ac2e02ea"
 default-features = false
 
 [build-dependencies]
