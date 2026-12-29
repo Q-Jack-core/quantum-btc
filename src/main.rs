@@ -2202,9 +2202,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 //  FIX: Mempool Bottomless Pit Protection (OOM).
                 // ML-DSA-65 signatures are exceptionally heavy. Enforce absolute physical cap of 10,000 txs (approx ~300MB).
-                if mempool_guard.tx_pool.len() > 10000 {
-                    tracing::warn!("[WARN] Watchdog: Mempool physical memory redline crossed (>10,000 txs). Executing emergency wipe to prevent OOM.");
-                    mempool_guard.clear_pool();
+                // The cheapest go first. Emptying the pool would let anyone clear
+                // everybody's transactions out of it by sending enough small ones.
+                let dropped = mempool_guard.trim_to(10_000);
+                if dropped > 0 {
+                    tracing::warn!("[WARN] Watchdog: Mempool over 10,000 txs. Dropped the {} with the lowest fee rates.", dropped);
                 }
                 drop(mempool_guard);
 
@@ -2901,9 +2903,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let mut fully_assembled_blocks = Vec::new();
                                         // Defer initialization to prevent unused assignment warnings.
                                         let responder_str: String;
+                                        // The peer on the other end of the connection. The name inside
+                                        // the message is whatever the sender wrote, and going by it let
+                                        // one peer get another one banned.
+                                        let responder = peer.to_string();
 
                                         match response {
-                                            crate::network::SyncResponse::DataResponse { blocks, responder } => {
+                                            crate::network::SyncResponse::DataResponse { blocks, responder: _ } => {
                                                 if blocks.is_empty() {
                                                     // Peer returned empty payload; trigger failover rescue to prevent 15s freeze
                                                     match block_tracker.on_network_failure(&request_id) {
@@ -2946,7 +2952,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 fully_assembled_blocks = blocks;
                                                 responder_str = responder;
                                             }
-                                            crate::network::SyncResponse::CompactBlockResponse { compact_block: cb_opt, responder } => {
+                                            crate::network::SyncResponse::CompactBlockResponse { compact_block: cb_opt, responder: _ } => {
 
                                                 if cb_opt.is_none() {
                                                     // Deterministic staggered failover: give relay peer 300ms to finish block verification
@@ -3034,7 +3040,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             final_txs.push(tx);
                                                         }
                                                     }
-                                                    fully_assembled_blocks.push(Block { header: compact_block.header, transactions: final_txs });
+                                                    let assembled = Block { header: compact_block.header, transactions: final_txs };
+                                                    // A transaction from our mempool can have the right id and another
+                                                    // valid signature than the one in the block. That is nobody's
+                                                    // fault, so ask for the block itself.
+                                                    if !consensus::ConsensusEngine::verify_merkle_root(&assembled)
+                                                        || !consensus::ConsensusEngine::verify_witness_commitment(&assembled)
+                                                    {
+                                                        tracing::info!("[INFO] Sync: Compact block did not add up. Requesting it in full.");
+                                                        let req = crate::network::SyncRequest::GetData {
+                                                            hashes: vec![actual_block_hash],
+                                                            requester: local_peer_id.to_string(),
+                                                            mode: crate::network::SyncMode::Full,
+                                                        };
+                                                        let req_id = swarm.behaviour_mut().req_resp.send_request(&peer, req);
+                                                        block_tracker.register_full_request(req_id, actual_block_hash);
+                                                        continue;
+                                                    }
+                                                    fully_assembled_blocks.push(assembled);
                                                     block_tracker.on_block_saved(&actual_block_hash);
                                                     responder_str = responder;
                                                 } else {
@@ -3046,8 +3069,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     continue;
                                                 }
                                             }
-                                            crate::network::SyncResponse::BlockTxnResponse { block_hash, transactions, responder } => {
-                                                if transactions.len() > 650 {
+                                            crate::network::SyncResponse::BlockTxnResponse { block_hash, transactions, responder: _ } => {
+                                                // No more than the block has. A fixed number here punished
+                                                // peers for answering in full about a large block.
+                                                let Some(most) = pending_compact_blocks.get(&block_hash).map(|(cb, _)| cb.short_ids.len() + 1) else { continue; };
+                                                if transactions.len() > most {
                                                     if let Ok(peer_id) = responder.parse::<libp2p::PeerId>() {
                                                         if safe_lock!(reputation).report_offense(&peer_id, NetworkOffense::MalformedData) {
                                                             let _ = swarm.disconnect_peer_id(peer_id);
@@ -3086,13 +3112,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         continue;
                                                     }
 
-                                                    fully_assembled_blocks.push(Block { header: cb.header, transactions: final_txs });
+                                                    let assembled = Block { header: cb.header, transactions: final_txs };
+                                                    // A transaction from our mempool can have the right id and another
+                                                    // valid signature than the one in the block. That is nobody's
+                                                    // fault, so ask for the block itself.
+                                                    if !consensus::ConsensusEngine::verify_merkle_root(&assembled)
+                                                        || !consensus::ConsensusEngine::verify_witness_commitment(&assembled)
+                                                    {
+                                                        tracing::info!("[INFO] Sync: Compact block did not add up. Requesting it in full.");
+                                                        let req = crate::network::SyncRequest::GetData {
+                                                            hashes: vec![block_hash],
+                                                            requester: local_peer_id.to_string(),
+                                                            mode: crate::network::SyncMode::Full,
+                                                        };
+                                                        let req_id = swarm.behaviour_mut().req_resp.send_request(&peer, req);
+                                                        block_tracker.register_full_request(req_id, block_hash);
+                                                        continue;
+                                                    }
+                                                    fully_assembled_blocks.push(assembled);
                                                     block_tracker.on_block_saved(&block_hash);
                                                     responder_str = responder;
                                                 } else { continue; }
                                             }
 
-                                            crate::network::SyncResponse::MempoolTxResponse { tx, responder } => {
+                                            crate::network::SyncResponse::MempoolTxResponse { tx, responder: _ } => {
                                                 if let Some(tx) = tx {
                                                     let tx_hash = tx.calculate_id();
                                                     /*  Tracker already cleared by global response handler. */
