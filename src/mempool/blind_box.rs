@@ -212,6 +212,18 @@ impl QuantumMempool {
         }
     }
 
+    /// Drops the transactions with the lowest fee rates until no more than
+    /// `most` are left. Returns how many went.
+    pub fn trim_to(&mut self, most: usize) -> usize {
+        let before = self.tx_pool.len();
+        while self.tx_pool.len() > most {
+            let Some(lowest) = self.fee_index.first().cloned() else { break };
+            self.evict_transaction_and_descendants(&lowest.tx_hash);
+            self.fee_index.remove(&lowest);
+        }
+        before - self.tx_pool.len()
+    }
+
     /// Empties the pool and every index that describes it. Tombstones are kept
     /// so the dropped txs aren't immediately re-admitted.
     pub fn clear_pool(&mut self) {
@@ -416,6 +428,20 @@ mod hardening_tests {
         }
     }
     fn fee_for(t: &Transaction, sats_per_wu: u64) -> u64 { t.get_weight() * sats_per_wu }
+
+    #[test]
+    fn trimming_keeps_the_transactions_that_pay_most() {
+        let mut mp = QuantumMempool::new();
+        for i in 0..40u8 {
+            let t = tx(&[([i + 1; 32], 0)], 1, 100);
+            mp.add_transaction(t.clone(), fee_for(&t, 10 + (i as u64 * 7) % 40)).unwrap();
+        }
+        assert_eq!(mp.trim_to(50), 0);
+        assert_eq!(mp.trim_to(15), 25);
+        assert!(mp.tx_pool.values().all(|e| e.fee >= e.weight * 35));
+        assert_eq!((mp.fee_index.len(), mp.spent_outpoints.len()), (15, 15));
+        assert_eq!(mp.current_weight, mp.tx_pool.values().map(|e| e.weight).sum::<u64>());
+    }
 
     #[test]
     fn rejects_fee_below_min_relay_rate() {

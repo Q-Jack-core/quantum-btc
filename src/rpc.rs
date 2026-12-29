@@ -1004,11 +1004,28 @@ async fn api_get_block_template(State(state): State<RpcState>, Json(req): Json<G
 }
 
 async fn api_submit_block(State(state): State<RpcState>, Json(req): Json<SubmitBlockReq>) -> Json<ApiResponse> {
-    let block = req.block;
+    let header = req.block.header.clone();
+    let p2p_tx = state.p2p_tx.clone();
+    let answer = tokio::task::spawn_blocking(move || connect_submitted_block(&state, req.block)).await;
+    let Ok(Json(answer)) = answer else {
+        return Json(ApiResponse { success: false, message: "Internal error".to_string(), tx_hash: None });
+    };
+    if answer.success {
+        // Network Broadcast via Gossipsub.
+        let _ = p2p_tx.send(NetworkPayload::BlockAnnouncement(header)).await;
+    }
+    Json(answer)
+}
+
+/// Holds the tip from the first check to the last write, as every other path
+/// that moves the chain does. Two blocks handed in at the same moment would
+/// otherwise both be connected at the same height.
+fn connect_submitted_block(state: &RpcState, block: Block) -> Json<ApiResponse> {
     let hash = block.calculate_hash();
+    let mut latest_block = state.latest_block.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Tip validation to prevent stale submissions.
-    let tip_hash = state.latest_block.lock().unwrap_or_else(|e| e.into_inner()).calculate_hash();
+    let tip_hash = latest_block.calculate_hash();
     if block.header.previous_hash != tip_hash {
         return Json(ApiResponse { success: false, message: "Rejected: Orphan block or invalid tip".to_string(), tx_hash: None });
     }
@@ -1071,14 +1088,14 @@ async fn api_submit_block(State(state): State<RpcState>, Json(req): Json<SubmitB
 
     // 3. Dispatch to isolated UtxoActor for ML-DSA-65 validation.
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-    let _ = state.utxo_tx.send(crate::utxo::UtxoCommand::ApplyBlock {
+    let _ = state.utxo_tx.blocking_send(crate::utxo::UtxoCommand::ApplyBlock {
         block: block.clone(),
         height: current_height,
         is_historical: false,
         resp: resp_tx,
-    }).await;
+    });
 
-    match resp_rx.await.unwrap_or(Err("Actor Channel Closed")) {
+    match resp_rx.blocking_recv().unwrap_or(Err("Actor Channel Closed")) {
         Ok(undo_log) => {
             // 4. Physical Commit Pipeline.
             let prev_hash = block.header.previous_hash;
@@ -1086,18 +1103,15 @@ async fn api_submit_block(State(state): State<RpcState>, Json(req): Json<SubmitB
             let new_work = current_work.saturating_add(block.header.get_block_proof());
 
             let (snap_tx, snap_rx) = tokio::sync::oneshot::channel();
-            let _ = state.utxo_tx.send(crate::utxo::UtxoCommand::GetSnapshot { resp: snap_tx }).await;
-            let utxo_snap = snap_rx.await.unwrap();
+            let _ = state.utxo_tx.blocking_send(crate::utxo::UtxoCommand::GetSnapshot { resp: snap_tx });
+            let utxo_snap = snap_rx.blocking_recv().unwrap();
 
             state.storage.commit_state_transition(block.clone(), current_height, &undo_log, &utxo_snap, new_work);
 
             // 5. Memory Pointer Updates.
-            *state.latest_block.lock().unwrap_or_else(|e| e.into_inner()) = block.clone();
+            *latest_block = block.clone();
             state.mempool.lock().unwrap_or_else(|e| e.into_inner()).atomic_sweep(&block.transactions);
-            crate::l2::pool::reconcile(&state.utxo_tx, &state.mempool, current_height + 1).await;
-
-            // 6. Network Broadcast via Gossipsub.
-            let _ = state.p2p_tx.send(NetworkPayload::BlockAnnouncement(block.header.clone())).await;
+            crate::l2::pool::reconcile_blocking(&state.utxo_tx, &state.mempool, current_height + 1);
 
             let hash_hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
             Json(ApiResponse { success: true, message: "Block accepted and broadcasted".to_string(), tx_hash: Some(hash_hex) })
