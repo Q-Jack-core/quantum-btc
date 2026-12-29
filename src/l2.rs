@@ -6,6 +6,7 @@
 // L2_ACTIVATION_HEIGHT, which is not scheduled.
 
 pub mod proof;
+pub mod rules;
 pub mod state;
 
 use sha2::{Digest, Sha256};
@@ -192,6 +193,15 @@ impl Ticket {
             }
         }
         out
+    }
+
+    /// Length of the preimage at the start of `bytes`, by its tag.
+    fn preimage_len(bytes: &[u8]) -> Result<usize, &'static str> {
+        match bytes.get(..8) {
+            Some(tag) if tag == DEPOSIT_TAG => Ok(DEPOSIT_PREIMAGE_LEN),
+            Some(tag) if tag == FORCE_TAG => Ok(FORCE_PREIMAGE_LEN),
+            _ => Err("L2: not a ticket preimage."),
+        }
     }
 
     /// Reads a preimage, accepting only what `to_preimage` writes.

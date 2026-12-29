@@ -41,6 +41,8 @@ pub struct ForceRequest {
 pub struct L2Meta {
     pub root: [u8; 32],
     pub batch_no: u64,
+    /// The next account to open. Indices are given out in order.
+    pub next_index: u32,
     pub pool: OutPoint,
     /// Height of the block the L2 froze in.
     pub frozen_at: Option<u64>,
@@ -193,6 +195,8 @@ impl BlockWork {
         self.work.meta = Some(L2Meta {
             root,
             batch_no: 0,
+            // Genesis writes account 0.
+            next_index: 1,
             pool,
             frozen_at: None,
             force: BTreeMap::new(),
@@ -207,6 +211,12 @@ impl BlockWork {
         meta.root = root;
         meta.batch_no += 1;
         meta.pool = pool;
+        Ok(())
+    }
+
+    /// A batch opened the accounts up to `next_index`.
+    pub fn open_accounts(&mut self, next_index: u32) -> Result<(), &'static str> {
+        self.live()?.next_index = next_index;
         Ok(())
     }
 

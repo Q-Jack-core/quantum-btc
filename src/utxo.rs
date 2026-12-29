@@ -550,11 +550,12 @@ impl UtxoState {
     /// Mutates the UTXO state based on a validated block and generates an undo log.
     pub fn process_block(&mut self, block: &Block, height: u64, is_historical: bool) -> Result<UtxoUndoLog, &'static str> {
         let unique_outputs = height >= crate::config::UNIQUE_OUTPUTS_HEIGHT;
-        self.process_block_with(block, height, is_historical, unique_outputs)
+        self.process_block_with(block, height, is_historical, unique_outputs, crate::config::L2_ACTIVATION_HEIGHT)
     }
 
-    /// `unique_outputs` turns on the two rules described at UNIQUE_OUTPUTS_HEIGHT.
-    fn process_block_with(&mut self, block: &Block, height: u64, is_historical: bool, unique_outputs: bool) -> Result<UtxoUndoLog, &'static str> {
+    /// `unique_outputs` turns on the two rules described at UNIQUE_OUTPUTS_HEIGHT,
+    /// and the L2 rules apply from `l2_height`.
+    pub(crate) fn process_block_with(&mut self, block: &Block, height: u64, is_historical: bool, unique_outputs: bool, l2_height: u64) -> Result<UtxoUndoLog, &'static str> {
         if block.transactions.is_empty() {
             return Err("Consensus Violation: Block contains no transactions.");
         }
@@ -565,6 +566,8 @@ impl UtxoState {
         // Solves intra-block dependencies (Child-Pays-For-Parent) and prevents CPU exhaustion.
         let mut virtual_utxo_cache: HashMap<OutPoint, UtxoRecord> = HashMap::new();
         let mut signature_tasks = Vec::new();
+        let mut l2_work = (height >= l2_height).then(|| self.l2.begin_block(height));
+        let mut l2_claims = Vec::new();
         //  Intra-block double-spend tracker.
         let mut in_block_spent_tracker: std::collections::HashSet<OutPoint> = std::collections::HashSet::new();
 
@@ -598,6 +601,8 @@ impl UtxoState {
                     [0u8; 32]
                 };
 
+                let first_task = signature_tasks.len();
+                let mut spent = Vec::new();
                 let mut input_sum: u64 = 0;
                 for (i, input) in tx.inputs.iter().enumerate() {
                     let op = OutPoint { tx_hash: input.previous_output_hash, vout: input.vout };
@@ -623,6 +628,24 @@ impl UtxoState {
                     // Queue for Phase 2 parallel computation
                     signature_tasks.push((tx, i, tx_core_hash, tx_witness_hash, record.clone()));
                     input_sum = checked_money_add(input_sum, record.output.value)?;
+                    if l2_work.is_some() {
+                        spent.push((op, record));
+                    }
+                }
+
+                if let Some(work) = &mut l2_work {
+                    let checked = crate::l2::rules::check(tx, tx_core_hash, &spent, height, l2_height, work)?;
+                    // The rules release custody inputs, and the claim proves
+                    // them. Every other input is signed for as usual.
+                    signature_tasks.drain(first_task..first_task + checked.custody_inputs);
+                    if let Some(refund_pkh) = checked.refund_pkh {
+                        // Signed by the key the ticket named. The ticket's own
+                        // recovery field is a commitment and not a key.
+                        let ticket = &mut signature_tasks[first_task].4.output;
+                        ticket.public_key_hash = refund_pkh;
+                        ticket.recovery = None;
+                    }
+                    l2_claims.extend(checked.claim);
                 }
 
                 let output_sum = checked_output_sum(&tx.outputs)?;
@@ -644,6 +667,10 @@ impl UtxoState {
                     is_coinbase,
                 });
             }
+        }
+
+        if l2_work.is_some() {
+            crate::l2::rules::no_custody(&block.transactions[0].outputs)?;
         }
 
         // Pre-flight coinbase validation.
@@ -685,6 +712,10 @@ impl UtxoState {
             return Err("Consensus Violation: Invalid ML-DSA-65 signature detected in block.");
         }
 
+        // Proofs last: they cost the most, and only an L2 transaction that is
+        // right in every other way gets here.
+        l2_claims.par_iter().try_for_each(|claim| claim.verify())?;
+
         // Phase 3 - Atomic Commit
         // All cryptographic proofs passed. State is now deterministically mutated.
         for (index, tx) in block.transactions.iter().enumerate() {
@@ -712,6 +743,11 @@ impl UtxoState {
 
         for wtxid in consumed_wtxids {
             self.verified_tx_cache.remove(&wtxid);
+        }
+
+        undo_log.l2 = l2_work.and_then(|work| work.finish());
+        if let Some(change) = &undo_log.l2 {
+            self.l2.apply(change);
         }
 
         Ok(undo_log)
@@ -1190,13 +1226,13 @@ mod unique_outputs_tests {
     fn mined_at_1000() -> (UtxoState, Transaction) {
         let mut state = UtxoState::new();
         let original = coinbase(1_000, MINER);
-        state.process_block_with(&block(vec![original.clone()]), 1_000, false, true).unwrap();
+        state.process_block_with(&block(vec![original.clone()]), 1_000, false, true, u64::MAX).unwrap();
         (state, original)
     }
 
     fn assert_refused(state: &mut UtxoState, b: &Block, height: u64, reason: &str) {
         let before = snapshot(state);
-        let err = state.process_block_with(b, height, false, true).err().expect("the block should be refused");
+        let err = state.process_block_with(b, height, false, true, u64::MAX).err().expect("the block should be refused");
         assert!(err.contains(reason), "expected `{reason}`, got: {err}");
         assert_eq!(snapshot(state), before, "a refused block must not change the UTXO set");
     }
@@ -1208,13 +1244,13 @@ mod unique_outputs_tests {
     fn without_the_rules_a_repeated_coinbase_destroys_the_original_on_reorg() {
         let mut state = UtxoState::new();
         let original = coinbase(1_000, MINER);
-        state.process_block_with(&block(vec![original.clone()]), 1_000, false, false).unwrap();
+        state.process_block_with(&block(vec![original.clone()]), 1_000, false, false, u64::MAX).unwrap();
         let op = first_output(&original);
         let before = snapshot(&state);
 
         let repeat = coinbase(1_000, MINER);
         assert_eq!(repeat.calculate_id(), original.calculate_id());
-        let undo = state.process_block_with(&block(vec![repeat]), 1_500, false, false).unwrap();
+        let undo = state.process_block_with(&block(vec![repeat]), 1_500, false, false, u64::MAX).unwrap();
         assert_eq!(state.unspent_outputs[&op].height, 1_500);
         assert_eq!(state.unspent_outputs.len(), 1);
         assert!(undo.spent_utxos.is_empty());
@@ -1240,7 +1276,7 @@ mod unique_outputs_tests {
             assert_refused(&mut state, &b, 1_500, "does not carry the block height");
         }
         let honest = block(vec![coinbase(1_500, [6u8; 32])]);
-        assert!(state.process_block_with(&honest, 1_500, false, true).is_ok());
+        assert!(state.process_block_with(&honest, 1_500, false, true, u64::MAX).is_ok());
     }
 
     #[test]
@@ -1260,7 +1296,7 @@ mod unique_outputs_tests {
 
         // Once the earlier output is gone the same block is fine.
         state.unspent_outputs.remove(&op);
-        assert!(state.process_block_with(&block(vec![cb]), 1_500, false, true).is_ok());
+        assert!(state.process_block_with(&block(vec![cb]), 1_500, false, true, u64::MAX).is_ok());
     }
 
     #[test]
@@ -1269,7 +1305,7 @@ mod unique_outputs_tests {
         let mut undo = Vec::new();
         for height in 1_000..1_003u64 {
             let b = block(vec![coinbase(height as u32, MINER)]);
-            undo.push(state.process_block_with(&b, height, false, true).unwrap());
+            undo.push(state.process_block_with(&b, height, false, true, u64::MAX).unwrap());
         }
         assert_eq!(state.unspent_outputs.len(), 3);
 
@@ -1284,7 +1320,7 @@ mod unique_outputs_tests {
     fn the_genesis_coinbase_is_exempt() {
         let genesis = Block::genesis();
         assert_ne!(genesis.transactions[0].inputs[0].vout, 0);
-        assert!(UtxoState::new().process_block_with(&genesis, 0, true, true).is_ok());
+        assert!(UtxoState::new().process_block_with(&genesis, 0, true, true, u64::MAX).is_ok());
     }
 
     #[test]

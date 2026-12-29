@@ -10,6 +10,7 @@ pub use qbtc_l2_merkle_air::batch::{Segment, Step};
 pub use qbtc_l2_merkle_air::multi::{Kind as UpdateKind, Record};
 pub use qbtc_l2_merkle_air::verifier::ExitRecord;
 
+use super::{Ticket, FORCE_PREIMAGE_LEN};
 use qbtc_l2_merkle_air::batch::verify_batch;
 use qbtc_l2_merkle_air::config::Config;
 use qbtc_l2_merkle_air::verifier::{
@@ -153,13 +154,14 @@ impl Force {
 
 /// Payload of an EXODUS: accounts that leave after a freeze.
 pub struct Exodus {
+    pub root: [u8; 32],
     pub records: Vec<ExitRecord>,
     pub proof: Proof<Config>,
 }
 
 impl Exodus {
     pub fn to_payload(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = self.root.to_vec();
         write_exits(&mut out, &self.records);
         write_proof(&mut out, &self.proof);
         out
@@ -167,15 +169,16 @@ impl Exodus {
 
     pub fn from_payload(payload: &[u8]) -> Result<Self, &'static str> {
         let mut r = Reader(payload);
+        let root = r.array()?;
         let records = read_exits(&mut r)?;
         check_sorted(&records)?;
         let proof = r.proof()?;
         r.finish()?;
-        Ok(Self { records, proof })
+        Ok(Self { root, records, proof })
     }
 
-    pub fn verify(&self, frozen_root: &[u8; 32], log_height: u8) -> Result<(), &'static str> {
-        check_exits(frozen_root, &self.records, log_height, &self.proof)
+    pub fn verify(&self, log_height: u8) -> Result<(), &'static str> {
+        check_exits(&self.root, &self.records, log_height, &self.proof)
     }
 }
 
@@ -189,16 +192,23 @@ pub struct Moved {
 }
 
 /// Payload of a BATCH: a chain of proven steps from the committed root to a new
-/// one, and the accounts that show a FORCE ticket to be stale.
+/// one, the accounts that show a FORCE ticket to be stale, and the tickets it
+/// sweeps, in the order of the inputs that spend them.
 ///
-/// Either may be missing. A ticket can be stale when it is filed, and an L2
-/// with nothing else to do still has to answer it.
+/// It names the root it starts from, so whether its proofs are right depends on
+/// the transaction alone, and a batch that came too late can be told from one
+/// that never was valid.
+///
+/// Either the steps or the moved accounts may be missing. A ticket can be stale
+/// when it is filed, and an L2 with nothing else to do still has to answer it.
 pub struct Batch {
+    pub old_root: [u8; 32],
+    pub tickets: Vec<Ticket>,
     pub segments: Vec<Segment>,
     pub moved: Option<Moved>,
 }
 
-/// What a valid batch moves. The records are in the segments.
+/// What a batch says it moves, which holds once its proofs are checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effects {
     pub new_root: [u8; 32],
@@ -209,7 +219,10 @@ pub struct Effects {
 
 impl Batch {
     pub fn to_payload(&self) -> Vec<u8> {
-        let mut out = vec![self.segments.len() as u8];
+        let mut out = self.old_root.to_vec();
+        out.extend_from_slice(&(self.tickets.len() as u32).to_le_bytes());
+        self.tickets.iter().for_each(|t| out.extend_from_slice(&t.to_preimage()));
+        out.push(self.segments.len() as u8);
         for seg in &self.segments {
             let (tag, height) = match &seg.step {
                 Step::Updates { kind: UpdateKind::Deposit, height, .. } => (DEPOSIT, height),
@@ -246,10 +259,18 @@ impl Batch {
         out
     }
 
-    /// Reads a payload whose first step starts at `old_root`.
-    pub fn from_payload(payload: &[u8], old_root: &[u8; 32]) -> Result<Self, &'static str> {
+    pub fn from_payload(payload: &[u8]) -> Result<Self, &'static str> {
         let mut r = Reader(payload);
-        let mut at = digest_from_bytes(old_root).ok_or(BAD_ROOT)?;
+        let old_root = r.array()?;
+        let mut at = digest_from_bytes(&old_root).ok_or(BAD_ROOT)?;
+        let count = r.u32()? as usize;
+        if count > r.0.len() / FORCE_PREIMAGE_LEN {
+            return Err(SHORT);
+        }
+        let mut tickets = Vec::with_capacity(count);
+        for _ in 0..count {
+            tickets.push(Ticket::from_preimage(r.take(Ticket::preimage_len(r.0)?)?)?);
+        }
         let count = r.u8()? as usize;
         if count > MAX_SEGMENTS {
             return Err("L2: too many proofs in a batch.");
@@ -278,28 +299,42 @@ impl Batch {
         if segments.is_empty() && moved.is_none() {
             return Err("L2: batch does nothing.");
         }
-        Ok(Self { segments, moved })
+        Ok(Self { old_root, tickets, segments, moved })
+    }
+
+    /// The sums and the root the steps claim.
+    pub fn effects(&self) -> Result<Effects, &'static str> {
+        let new_root = self.segments.last().map_or(self.old_root, |s| digest_to_bytes(&s.new_root));
+        let mut effects = Effects { new_root, deposits: 0, exits: 0, fees: 0 };
+        for seg in &self.segments {
+            let (total, amounts): (_, Vec<u64>) = match &seg.step {
+                Step::Transfers { total_fees, .. } => (&mut effects.fees, vec![*total_fees]),
+                Step::Updates { kind: UpdateKind::LiveExit, records, .. } => {
+                    (&mut effects.exits, records.iter().map(|r| r.amount).collect())
+                }
+                Step::Updates { records, .. } => {
+                    (&mut effects.deposits, records.iter().map(|r| r.amount).collect())
+                }
+            };
+            for amount in amounts {
+                *total = total.checked_add(amount).ok_or("L2: amounts add up to too much.")?;
+            }
+        }
+        Ok(effects)
     }
 
     /// Checks every proof. `payouts` is the transaction's payouts hash, which
     /// each step was proven for.
-    pub fn verify(
-        &self,
-        old_root: &[u8; 32],
-        payouts: &[u8; 32],
-    ) -> Result<Effects, &'static str> {
-        let start = digest_from_bytes(old_root).ok_or(BAD_ROOT)?;
+    pub fn verify(&self, payouts: &[u8; 32]) -> Result<(), &'static str> {
+        let start = digest_from_bytes(&self.old_root).ok_or(BAD_ROOT)?;
         let end = self.segments.last().map_or(start, |s| s.new_root);
-        let mut effects =
-            Effects { new_root: digest_to_bytes(&end), deposits: 0, exits: 0, fees: 0 };
         if !self.segments.is_empty() {
-            let sums = verify_batch(start, end, payouts, &self.segments).map_err(|_| REFUSED)?;
-            (effects.deposits, effects.exits, effects.fees) = (sums.deposits, sums.exits, sums.fees);
+            verify_batch(start, end, payouts, &self.segments).map_err(|_| REFUSED)?;
         }
         if let Some(moved) = &self.moved {
-            check_exits(&effects.new_root, &moved.records, moved.log_height, &moved.proof)?;
+            check_exits(&digest_to_bytes(&end), &moved.records, moved.log_height, &moved.proof)?;
         }
-        Ok(effects)
+        Ok(())
     }
 }
 
@@ -333,6 +368,7 @@ fn read_updates(r: &mut Reader, tag: u8, height: usize) -> Result<Step, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l2::Destination;
     use qbtc_l2_merkle_air::batch::{prove_deposits, prove_live_exits, prove_openings, Opening};
     use qbtc_l2_merkle_air::qbtc_l2_state::hash::Hasher;
     use qbtc_l2_merkle_air::qbtc_l2_state::state::{Account, StateTree};
@@ -344,6 +380,14 @@ mod tests {
     const B: u32 = 9;
     const NEW: u32 = 12;
 
+    fn tickets() -> Vec<Ticket> {
+        let (refund_pkh, env) = ([5; 32], [6; 32]);
+        vec![
+            Ticket::Deposit { to: Destination::Existing { index: A }, refund_pkh, expiry_height: 9, env },
+            Ticket::Force { index: B, counter: 2, refund_pkh, env },
+        ]
+    }
+
     struct Fixture {
         old_root: [u8; 32],
         batch: Vec<u8>,
@@ -354,9 +398,9 @@ mod tests {
         exodus: Vec<u8>,
     }
 
-    fn payload_of(records: Vec<ExitRecord>, log_height: u32, proof: Proof<Config>) -> Vec<u8> {
+    fn payload_of(old_root: [u8; 32], records: Vec<ExitRecord>, log_height: u32, proof: Proof<Config>) -> Vec<u8> {
         let moved = Some(Moved { log_height: log_height as u8, records, proof });
-        Batch { segments: vec![], moved }.to_payload()
+        Batch { old_root, tickets: vec![], segments: vec![], moved }.to_payload()
     }
 
     /// Proving is slow in a debug build, so every test reads the same proofs.
@@ -376,7 +420,7 @@ mod tests {
             let record = records[0].clone();
             let force = Force { root: old_root, record, refund_pkh: [8; 32], proof }.to_payload();
             let (records, _, proof) = prove_exits(&tree, &[A, B]);
-            let exodus = Exodus { records, proof }.to_payload();
+            let exodus = Exodus { root: old_root, records, proof }.to_payload();
 
             let auth_root = digest_from_bytes(&[3; 32]).unwrap();
             let opening = Opening { index: NEW, amount: 700, auth_root, owner: [4; 32] };
@@ -386,12 +430,12 @@ mod tests {
                 prove_live_exits(&mut tree, &h, &[B], &PAYOUTS),
             ];
             let (records, log_height, proof) = prove_exits(&tree, &[B]);
-            let only_moved = payload_of(records.clone(), log_height, proof);
+            let only_moved = payload_of(digest_to_bytes(&tree.root()), records.clone(), log_height, proof);
             let (_, _, proof) = prove_exits(&tree, &[B]);
             let moved = Some(Moved { log_height: log_height as u8, records, proof });
             Fixture {
                 old_root,
-                batch: Batch { segments, moved }.to_payload(),
+                batch: Batch { old_root, tickets: tickets(), segments, moved }.to_payload(),
                 only_moved,
                 end: digest_to_bytes(&tree.root()),
                 force,
@@ -403,50 +447,54 @@ mod tests {
     #[test]
     fn a_batch_survives_the_round_trip_and_verifies() {
         let f = fixture();
-        let batch = Batch::from_payload(&f.batch, &f.old_root).unwrap();
+        let batch = Batch::from_payload(&f.batch).unwrap();
         assert!(batch.to_payload() == f.batch);
-        let effects = batch.verify(&f.old_root, &PAYOUTS).unwrap();
+        assert_eq!((batch.old_root, &batch.tickets), (f.old_root, &tickets()));
         let expected = Effects { new_root: f.end, deposits: 750, exits: 3_000, fees: 0 };
-        assert_eq!(effects, expected);
+        assert_eq!(batch.effects(), Ok(expected));
+        assert_eq!(batch.verify(&PAYOUTS), Ok(()));
         let moved = &batch.moved.as_ref().unwrap().records[0];
         assert_eq!((moved.index, moved.balance, moved.counter), (B, 0, 3));
         // The payouts are what keeps a copied batch from paying someone else.
-        assert_eq!(batch.verify(&f.old_root, &[0x43; 32]), Err(REFUSED));
-        assert!(batch.verify(&f.end, &PAYOUTS).is_err());
+        assert_eq!(batch.verify(&[0x43; 32]), Err(REFUSED));
+        let mut other = f.batch.clone();
+        other[..32].copy_from_slice(&f.end);
+        assert_eq!(Batch::from_payload(&other).unwrap().verify(&PAYOUTS), Err(REFUSED));
     }
 
     #[test]
     fn a_batch_may_only_answer_stale_tickets() {
         let f = fixture();
-        let batch = Batch::from_payload(&f.only_moved, &f.end).unwrap();
+        let batch = Batch::from_payload(&f.only_moved).unwrap();
         let expected = Effects { new_root: f.end, deposits: 0, exits: 0, fees: 0 };
-        assert_eq!(batch.verify(&f.end, &PAYOUTS), Ok(expected));
-        assert_eq!(batch.verify(&f.old_root, &PAYOUTS), Err(REFUSED));
-        assert!(Batch::from_payload(&[0], &f.end).is_err(), "a batch that does nothing");
-        assert!(Batch::from_payload(&[], &f.end).is_err());
+        assert_eq!(batch.effects(), Ok(expected));
+        assert_eq!(batch.verify(&PAYOUTS), Ok(()));
+        let mut other = f.only_moved.clone();
+        other[..32].copy_from_slice(&f.old_root);
+        assert_eq!(Batch::from_payload(&other).unwrap().verify(&PAYOUTS), Err(REFUSED));
+        let nothing = [&f.end[..], &[0; 5]].concat();
+        assert_eq!(Batch::from_payload(&nothing).err(), Some("L2: batch does nothing."));
+        assert_eq!(Batch::from_payload(&[]).err(), Some(SHORT));
     }
 
     #[test]
     fn a_later_proof_in_the_chain_cannot_be_dropped_or_moved() {
         let f = fixture();
-        let read = || Batch::from_payload(&f.batch, &f.old_root).unwrap();
+        let read = || Batch::from_payload(&f.batch).unwrap();
+        let ok = |b: Batch| Batch::from_payload(&b.to_payload()).unwrap().verify(&PAYOUTS).is_ok();
+        assert!(ok(read()));
         for i in 0..3 {
             let mut batch = read();
             batch.segments.remove(i);
-            let payload = batch.to_payload();
-            let ok = Batch::from_payload(&payload, &f.old_root)
-                .and_then(|b| b.verify(&f.old_root, &PAYOUTS));
-            assert!(ok.is_err(), "without step {i}");
+            assert!(!ok(batch), "without step {i}");
         }
         let mut batch = read();
         batch.segments.swap(0, 1);
-        let ok = Batch::from_payload(&batch.to_payload(), &f.old_root)
-            .and_then(|b| b.verify(&f.old_root, &PAYOUTS));
-        assert!(ok.is_err());
+        assert!(!ok(batch));
         // The bond of a ticket is lost only if the counter shown is the real one.
         let mut batch = read();
         batch.moved.as_mut().unwrap().records[0].counter += 1;
-        assert_eq!(batch.verify(&f.old_root, &PAYOUTS), Err(REFUSED));
+        assert!(!ok(batch));
     }
 
     #[test]
@@ -477,28 +525,30 @@ mod tests {
         let exodus = Exodus::from_payload(&f.exodus).unwrap();
         assert!(exodus.to_payload() == f.exodus);
         assert_eq!(exodus.records.iter().map(|r| r.index).collect::<Vec<_>>(), [A, B]);
-        assert_eq!(exodus.verify(&f.old_root, 7), Ok(()));
-        assert_eq!(exodus.verify(&f.end, 7), Err(REFUSED));
+        assert_eq!(exodus.verify(7), Ok(()));
+        let mut later = Exodus::from_payload(&f.exodus).unwrap();
+        later.root = f.end;
+        assert_eq!(later.verify(7), Err(REFUSED));
         for list in [[1, 0], [0, 0], [1, 1]] {
             let records = list.iter().map(|&i| exodus.records[i].clone()).collect();
             let proof = Exodus::from_payload(&f.exodus).unwrap().proof;
-            let payload = Exodus { records, proof }.to_payload();
+            let payload = Exodus { root: f.old_root, records, proof }.to_payload();
             assert!(Exodus::from_payload(&payload).is_err(), "{list:?}");
         }
     }
 
     #[test]
     fn lengths_are_checked_before_anything_is_allocated() {
-        let f = fixture();
         let huge = u32::MAX.to_le_bytes();
-        assert_eq!(Exodus::from_payload(&huge).err(), Some(SHORT));
-        let mut batch = vec![1, DEPOSIT, 7];
-        batch.extend_from_slice(&[0; 32]);
-        batch.extend_from_slice(&huge);
-        assert_eq!(Batch::from_payload(&batch, &f.old_root).err(), Some(SHORT));
-        assert_eq!(Batch::from_payload(&[16], &f.old_root).err(), Some(SHORT));
+        let root = [0; 32];
+        assert_eq!(Exodus::from_payload(&[&root[..], &huge].concat()).err(), Some(SHORT));
+        assert_eq!(Batch::from_payload(&[&root[..], &huge].concat()).err(), Some(SHORT));
+        let start = [&root[..], &[0; 4]].concat();
+        let step = [&start[..], &[1, DEPOSIT, 7], &root, &huge].concat();
+        assert_eq!(Batch::from_payload(&step).err(), Some(SHORT));
+        assert_eq!(Batch::from_payload(&[&start[..], &[16]].concat()).err(), Some(SHORT));
         for count in [17, 255] {
-            let error = Batch::from_payload(&[count], &f.old_root).err();
+            let error = Batch::from_payload(&[&start[..], &[count]].concat()).err();
             assert_eq!(error, Some("L2: too many proofs in a batch."));
         }
     }
@@ -523,15 +573,14 @@ mod tests {
             }
         };
         check("batch", &f.batch, &|p| {
-            Batch::from_payload(p, &f.old_root)
-                .is_ok_and(|b| b.verify(&f.old_root, &PAYOUTS).is_ok())
+            Batch::from_payload(p).is_ok_and(|b| b.tickets == tickets() && b.verify(&PAYOUTS).is_ok())
         });
-        // The proof does not cover the refund key. The ticket's commitment does.
+        // The proofs do not cover the tickets or the refund key. Commitments do.
         check("force", &f.force, &|p| {
             Force::from_payload(p).is_ok_and(|x| x.refund_pkh == [8; 32] && x.verify(6).is_ok())
         });
         check("exodus", &f.exodus, &|p| {
-            Exodus::from_payload(p).is_ok_and(|x| x.verify(&f.old_root, 7).is_ok())
+            Exodus::from_payload(p).is_ok_and(|x| x.verify(7).is_ok())
         });
     }
 }
