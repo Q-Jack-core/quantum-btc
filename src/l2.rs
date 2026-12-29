@@ -5,6 +5,7 @@
 // No consensus rule uses this yet. Those that will activate at
 // L2_ACTIVATION_HEIGHT, which is not scheduled.
 
+pub mod proof;
 pub mod state;
 
 use sha2::{Digest, Sha256};

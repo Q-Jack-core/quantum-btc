@@ -77,6 +77,12 @@ tracing-appender = "0.2.3"
 indexmap = "2.14.0"
 lazy_static = "1.5.0"
 
+# The L2 proof verifier. Pinned, because which proofs pass is consensus.
+[dependencies.qbtc-l2-merkle-air]
+git = "https://github.com/kaito-zero/qbtc-l2-prover"
+rev = "3c43840c4553a468d4392552fcdb02b312c81764"
+default-features = false
+
 [build-dependencies]
 cc = "1.0.83"
 
