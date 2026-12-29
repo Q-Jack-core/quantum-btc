@@ -55,3 +55,8 @@ pub const ASERT_CUBIC_FIX_HEIGHT: u64 = u64::MAX;
 // back. Both rules only tighten validation, and the miner has always written
 // the height into vout. u64::MAX means not scheduled: no block is affected.
 pub const UNIQUE_OUTPUTS_HEIGHT: u64 = 0;
+
+// Height from which the L2 transaction rules in src/l2.rs apply. It is meant
+// to be the same height as ASERT_CUBIC_FIX_HEIGHT, so that operators go
+// through one upgrade. u64::MAX means not scheduled: no block is affected.
+pub const L2_ACTIVATION_HEIGHT: u64 = u64::MAX;

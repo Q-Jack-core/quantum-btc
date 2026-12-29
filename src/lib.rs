@@ -14,3 +14,4 @@ pub mod wallet;
 pub mod storage;
 pub mod utxo;
 pub mod config;
+pub mod l2;
