@@ -51,6 +51,9 @@ pub struct MemoryVault {
     pub header_chain: Vec<[u8; 32]>,
     pub map_orphan_blocks: HashMap<[u8; 32], Block>,
     pub map_orphan_blocks_by_prev: HashMap<[u8; 32], Vec<[u8; 32]>>,
+    // Blocks that broke a rule when they were connected, and what was built on
+    // them. Kept in memory only, so a restart gives them another chance.
+    pub invalid_blocks: std::collections::HashSet<[u8; 32]>,
     // CORE-V6: Unified Storage View (Staging Area)
     pub staged_blocks: HashMap<[u8; 32], Block>,
 }
@@ -171,6 +174,7 @@ impl QuantumStorage {
                 header_chain,
                 map_orphan_blocks: HashMap::new(),
                 map_orphan_blocks_by_prev: HashMap::new(),
+                invalid_blocks: std::collections::HashSet::new(),
                 staged_blocks: HashMap::new(),
             }),
             io_lock: std::sync::Mutex::new(()),
@@ -353,6 +357,20 @@ impl QuantumStorage {
             index.has_data = true;
             self.save_block_index(index);
         }
+    }
+
+    pub fn mark_invalid(&self, block_hash: [u8; 32]) {
+        self.vault.write().unwrap().invalid_blocks.insert(block_hash);
+    }
+
+    /// Whether a block is known to be invalid, or builds on one that is. In the
+    /// second case it is remembered as well, so that its own children are found.
+    pub fn is_invalid(&self, block_hash: &[u8; 32], previous_hash: &[u8; 32]) -> bool {
+        let mut vault = self.vault.write().unwrap();
+        if vault.invalid_blocks.contains(previous_hash) {
+            vault.invalid_blocks.insert(*block_hash);
+        }
+        vault.invalid_blocks.contains(block_hash)
     }
 
     pub fn rollback_chain(&self, fork_idx: usize) {
