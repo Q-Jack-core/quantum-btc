@@ -593,6 +593,9 @@ fn connected_header_height(storage: &QuantumStorage, chain: &[[u8; 32]]) -> u64 
     best_h
 }
 
+/// A tip older than this means that the node is still catching up.
+const MAX_TIP_AGE_SECS: u64 = 24 * 60 * 60;
+
 pub(super) fn is_node_in_ibd(state: &RpcState) -> bool {
     let chain = state.storage.get_chain_list();
     if chain.is_empty() {
@@ -1007,7 +1010,13 @@ async fn dispatch_method(
                     (b.header.timestamp, b.header.target, 0u128)
                 }
             };
-            let ibd = is_node_in_ibd(&ctx.state);
+            // Headers and blocks arrive together, so a node far behind the network
+            // still has a block for every header it knows. The age of the tip
+            // tells. Reported only: payouts and mining do not stop on it.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let ibd = is_node_in_ibd(&ctx.state) || tip_time.saturating_add(MAX_TIP_AGE_SECS) < now;
             let progress = if header_height == 0 {
                 1.0
             } else {

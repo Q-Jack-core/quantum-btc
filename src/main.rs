@@ -147,6 +147,56 @@ macro_rules! println {
     };
 }
 
+/// An amount in QBTC as typed, in satoshis. Anything unclear is refused: zero,
+/// more than eight decimals, a comma, a sign.
+fn parse_cli_amount(text: &str) -> Option<u64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) || fraction.len() > 8 {
+        return None;
+    }
+    let sats = format!("{whole}{fraction:0<8}").parse::<u64>().ok()?;
+    (quantum_btc::utxo::DUST_LIMIT..=quantum_btc::utxo::MAX_MONEY).contains(&sats).then_some(sats)
+}
+
+/// A public key hash typed as 64 hex digits. A wrong digit must not turn into
+/// some other address: coins sent there are gone.
+fn parse_cli_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(hash)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn amounts_are_read_exactly_or_refused() {
+        assert_eq!(parse_cli_amount("1"), Some(100_000_000));
+        assert_eq!(parse_cli_amount("1.5"), Some(150_000_000));
+        assert_eq!(parse_cli_amount(".5"), Some(50_000_000));
+        assert_eq!(parse_cli_amount("0.00000546"), Some(546));
+        for wrong in ["", ".", "0", "0.00000001", "1,5", "-1", "+1", "1.5x", "1.123456789", "1.2.3", "99999999999999999999", "21000001"] {
+            assert_eq!(parse_cli_amount(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_hash_is_no_address() {
+        let good = "ab".repeat(32);
+        assert_eq!(parse_cli_hash(&good), Some([0xAB; 32]));
+        assert_eq!(parse_cli_hash(&good.replacen('b', "g", 1)), None);
+        assert_eq!(parse_cli_hash(&good[1..]), None);
+        assert_eq!(parse_cli_hash(&"é".repeat(32)), None);
+    }
+}
+
 const MAX_PEERS: usize = 50;
 const MAX_REORG_DEPTH: u64 = 864000;
 
@@ -1245,6 +1295,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rt_handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             while flag_clone.load(Ordering::SeqCst) {
+                // Taken before the tip is read, so that a block arriving while
+                // the template is built is not missed.
+                let tip_moved = engine_idle_notify_clone.notified();
                 let previous_hash = safe_lock!(latest_block_clone).calculate_hash();
                 let current_height = storage_clone.get_chain_list().len() as u64;
 
@@ -1294,7 +1347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = daemon_cmd_tx_clone.send(miner::MinerCommand::Mine(template));
                 miner::PENDING_CMD.store(true, Ordering::Relaxed);
 
-                engine_idle_notify_clone.notified().await;
+                tip_moved.await;
             }
         });
     }
@@ -1400,6 +1453,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             rt_handle.spawn(async move {
                                 while flag_clone.load(Ordering::SeqCst) {
+                                    // Taken before the tip is read, so that a block arriving
+                                    // while the template is built is not missed.
+                                    let tip_moved = engine_idle_notify_clone.notified();
                                     let previous_hash =
                                         safe_lock!(latest_block_clone).calculate_hash();
                                     let current_height =
@@ -1454,7 +1510,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .send(quantum_btc::miner::MinerCommand::Mine(template));
                                     quantum_btc::miner::PENDING_CMD.store(true, Ordering::Relaxed);
 
-                                    engine_idle_notify_clone.notified().await;
+                                    tip_moved.await;
                                 }
                                 println!("[INFO] Miner: Auto-mine process terminated.");
                             });
@@ -1785,22 +1841,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &password,
                     ) {
                         Ok(my_wallet) => {
-                            let amount_atomic: u64 = if let Some(dot_idx) = amount_str.find('.') {
-                                let mut int_part = amount_str[..dot_idx].to_string();
-                                let mut frac_part = amount_str[dot_idx + 1..].to_string();
-                                if frac_part.len() > 8 {
-                                    frac_part.truncate(8);
-                                }
-                                while frac_part.len() < 8 {
-                                    frac_part.push('0');
-                                }
-                                int_part.push_str(&frac_part);
-                                int_part.parse().unwrap_or(0)
-                            } else {
-                                amount_str
-                                    .parse::<u64>()
-                                    .unwrap_or(0)
-                                    .saturating_mul(100_000_000)
+                            let Some(amount_atomic) = parse_cli_amount(amount_str) else {
+                                println!("[ERROR] Transfer: '{}' is not an amount that can be sent.", amount_str);
+                                continue;
                             };
                             let amount_qbtc = amount_atomic as f64 / 100_000_000.0;
 
@@ -1838,12 +1881,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 println!(
                                     "[WARN] Transfer: Raw hex used. Checksum validation bypassed."
                                 );
-                                for i in 0..32 {
-                                    target_hash[i] =
-                                        u8::from_str_radix(&recipient_hex[i * 2..i * 2 + 2], 16)
-                                            .unwrap_or(0);
+                                if let Some(hash) = parse_cli_hash(recipient_hex) {
+                                    target_hash = hash;
+                                    is_valid_target = true;
                                 }
-                                is_valid_target = true;
                             }
 
                             if !is_valid_target {
@@ -3596,7 +3637,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                     let err_str = e.to_string().to_lowercase();
                                                                     tracing::warn!("[WARN] Consensus: Block state transition failed during reorg: {}", e);
                                                                     if e != "Actor Channel Closed" {
-                                                                        storage_clone.mark_invalid(*hash_to_apply);
+                                                                        storage_clone.mark_invalid(&b_apply);
                                                                     }
 
                                                                     if err_str.contains("signature") || err_str.contains("merkle") {
