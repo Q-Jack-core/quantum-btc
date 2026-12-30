@@ -395,8 +395,15 @@ impl QuantumStorage {
         }
     }
 
-    pub fn mark_invalid(&self, block_hash: [u8; 32]) {
-        self.vault.write().unwrap().invalid_blocks.insert(block_hash);
+    /// Remembers a block that broke a rule. The block hash does not cover the
+    /// signatures unless the witness commitment is right, and below
+    /// WITNESS_COMMITMENT_ACTIVATION_HEIGHT nothing has checked that: a peer
+    /// could send a good block with broken signatures and have the good one
+    /// refused from then on.
+    pub fn mark_invalid(&self, block: &Block) {
+        if crate::consensus::ConsensusEngine::verify_witness_commitment(block) {
+            self.vault.write().unwrap().invalid_blocks.insert(block.calculate_hash());
+        }
     }
 
     /// Whether a block is known to be invalid, or builds on one that is. In the
@@ -432,14 +439,6 @@ impl QuantumStorage {
                 // MUST execute before the UndoLog is eradicated.
                 if let Ok(Some(undo_bytes)) = self.db.get(&undo_key) {
                     if let Ok(undo_log) = bincode::deserialize::<UtxoUndoLog>(&undo_bytes) {
-                        // Reverse Phase B: Physically eradicate UTXOs created by the orphaned block.
-                        for outpoint in &undo_log.newly_created_outpoints {
-                            let mut utxo_key = PREFIX_UTXO.to_vec();
-                            utxo_key.extend_from_slice(&outpoint.tx_hash);
-                            utxo_key.extend_from_slice(&outpoint.vout.to_be_bytes());
-                            batch.delete(&utxo_key);
-                        }
-                        
                         // Reverse Phase A: Physically resurrect UTXOs spent by the orphaned block.
                         for (outpoint, record) in &undo_log.spent_utxos {
                             let mut utxo_key = PREFIX_UTXO.to_vec();
@@ -447,6 +446,16 @@ impl QuantumStorage {
                             utxo_key.extend_from_slice(&outpoint.vout.to_be_bytes());
                             let record_encoded = bincode::serialize(record).expect("Fatal: UTXO serialization fault during rollback");
                             batch.put(&utxo_key, &record_encoded);
+                        }
+
+                        // Reverse Phase B: Physically eradicate UTXOs created by the orphaned block.
+                        // Second, as in memory: an output the block both made and spent is in
+                        // both lists, and must not come back.
+                        for outpoint in &undo_log.newly_created_outpoints {
+                            let mut utxo_key = PREFIX_UTXO.to_vec();
+                            utxo_key.extend_from_slice(&outpoint.tx_hash);
+                            utxo_key.extend_from_slice(&outpoint.vout.to_be_bytes());
+                            batch.delete(&utxo_key);
                         }
                     }
                 }
@@ -1120,6 +1129,129 @@ mod hardening_tests {
         drop(storage);
         let storage = QuantumStorage::new(dir.path());
         assert_eq!(storage.get_chain_list(), chain[..3]);
+    }
+
+    #[test]
+    fn a_block_with_swapped_signatures_does_not_condemn_the_real_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = QuantumStorage::new(dir.path());
+        let real = Block::new([1; 32], Block::genesis().transactions, 1, 0);
+        let mut tampered = real.clone();
+        tampered.transactions[0].witnesses[0].signature = vec![9; 8];
+        assert_eq!(tampered.calculate_hash(), real.calculate_hash());
+
+        storage.mark_invalid(&tampered);
+        assert!(!storage.is_invalid(&real.calculate_hash(), &[1; 32]));
+        storage.mark_invalid(&real);
+        assert!(storage.is_invalid(&real.calculate_hash(), &[1; 32]));
+        // What builds on it goes with it.
+        assert!(storage.is_invalid(&[2; 32], &real.calculate_hash()));
+    }
+
+    /// Connects, disconnects and restarts at random, with coins that are made and
+    /// spent inside one block, and compares the coins on disk with the ones in
+    /// memory after every step.
+    #[test]
+    fn the_coins_on_disk_stay_the_coins_in_memory() {
+        use crate::transaction::{OutPoint, Transaction, TxIn, TxOut, TxWitness};
+        use std::collections::BTreeMap;
+
+        let rounds = std::env::var("QBTC_TEST_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(15);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let coins = |state: &UtxoState| -> BTreeMap<([u8; 32], u32), u64> {
+            state.unspent_outputs.iter().map(|(op, r)| ((op.tx_hash, op.vout), r.output.value)).collect()
+        };
+
+        for round in 0..rounds {
+            let dir = tempfile::tempdir().unwrap();
+            let mut storage = QuantumStorage::new(dir.path());
+            let mut state = UtxoState::new();
+            let mut chain: Vec<(Block, UtxoUndoLog)> = Vec::new();
+            let mut stamp = 0u32;
+
+            for step in 0..40 {
+                match random(10) {
+                    // A reorganisation of up to four blocks.
+                    0..=2 if chain.len() > 1 => {
+                        let depth = 1 + random(4.min(chain.len() as u64 - 1)) as usize;
+                        for _ in 0..depth {
+                            state.disconnect_block(&chain.pop().unwrap().1).unwrap();
+                        }
+                        storage.rollback_chain(chain.len() - 1);
+                    }
+                    3 => {
+                        drop(storage);
+                        storage = QuantumStorage::new(dir.path());
+                    }
+                    // One block, or several written at once as a sync does.
+                    kind => {
+                        let mut batch = Vec::new();
+                        for _ in 0..(if kind > 7 { 3 } else { 1 }) {
+                            let height = chain.len() as u64;
+                            stamp += 1;
+                            let made = |value| TxOut { value, public_key_hash: [stamp as u8; 32], recovery: None };
+                            let mut transactions = vec![Transaction {
+                                inputs: vec![TxIn { previous_output_hash: [0; 32], vout: height as u32 }],
+                                outputs: vec![made(50_0000_0000 - stamp as u64)],
+                                witnesses: vec![TxWitness { signature: vec![], public_key: vec![] }],
+                            }];
+                            let mut open: Vec<(OutPoint, u64)> = state.unspent_outputs.iter()
+                                .filter(|(_, r)| !r.is_coinbase || height >= r.height + crate::config::COINBASE_MATURITY)
+                                .map(|(op, r)| (op.clone(), r.output.value))
+                                .collect();
+                            open.sort_by_key(|(op, _)| (op.tx_hash, op.vout));
+                            for _ in 0..random(5) {
+                                if open.is_empty() { break; }
+                                let (op, value) = open.swap_remove(random(open.len() as u64) as usize);
+                                let tx = Transaction {
+                                    inputs: vec![TxIn { previous_output_hash: op.tx_hash, vout: op.vout }],
+                                    outputs: vec![made(value / 2), made(value - value / 2)],
+                                    witnesses: vec![],
+                                };
+                                let id = tx.calculate_id();
+                                // Open again at once, to the next one in this block too.
+                                open.extend([(OutPoint { tx_hash: id, vout: 0 }, value / 2), (OutPoint { tx_hash: id, vout: 1 }, value - value / 2)]);
+                                transactions.push(tx);
+                            }
+                            // Something to spend before any coinbase has matured.
+                            if height == 0 {
+                                let op = OutPoint { tx_hash: [7; 32], vout: 0 };
+                                let record = crate::utxo::UtxoRecord { output: made(1 << 40), height: 0, is_coinbase: false };
+                                state.unspent_outputs.insert(op.clone(), record.clone());
+                                let mut key = PREFIX_UTXO.to_vec();
+                                key.extend_from_slice(&op.tx_hash);
+                                key.extend_from_slice(&op.vout.to_be_bytes());
+                                storage.db.put(&key, bincode::serialize(&record).unwrap()).unwrap();
+                            }
+                            let previous = chain.last().map_or([0; 32], |(b, _)| b.calculate_hash());
+                            let mut block = Block::new(previous, transactions, 1 << 40, 0);
+                            block.header.timestamp = stamp as u64;
+                            let undo_log = state.process_block(&block, height, true).unwrap();
+                            chain.push((block.clone(), undo_log.clone()));
+                            batch.push(BatchCommitInstruction { block, height, undo_log, accumulated_work: height as u128 + 1 });
+                        }
+                        if batch.len() == 1 {
+                            let one = batch.pop().unwrap();
+                            storage.commit_state_transition(one.block, one.height, &one.undo_log, &state, one.accumulated_work);
+                        } else {
+                            for b in &batch {
+                                storage.stage_verified_block(b.block.clone(), b.height, b.accumulated_work);
+                            }
+                            storage.commit_state_batch(batch, &state);
+                        }
+                    }
+                }
+                let hashes: Vec<_> = chain.iter().map(|(b, _)| b.calculate_hash()).collect();
+                assert_eq!(storage.get_chain_list(), hashes, "round {round}, step {step}");
+                assert_eq!(coins(&storage.load_utxo_state().unwrap()), coins(&state), "round {round}, step {step}");
+            }
+        }
     }
 
     /// Drives the L2 state through the same calls the node makes and checks

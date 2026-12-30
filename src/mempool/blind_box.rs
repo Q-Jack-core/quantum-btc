@@ -166,6 +166,17 @@ impl QuantumMempool {
             }
         }
 
+        // A reorganisation puts transactions back from the tip down, so a child
+        // can be here before its parent. Without the link the child would wait
+        // for the parent for ever.
+        if (0..tx.outputs.len() as u32).any(|vout| self.spent_outpoints.contains(&(tx_hash, vout))) {
+            for (child, entry) in &self.tx_pool {
+                for _ in entry.tx.inputs.iter().filter(|i| i.previous_output_hash == tx_hash) {
+                    self.child_index.entry(tx_hash).or_default().push(*child);
+                }
+            }
+        }
+
         self.tx_pool.insert(tx_hash, MempoolEntry {
             tx,
             fee,
@@ -506,6 +517,19 @@ mod validation_tests {
             outputs: vec![TxOut { value: seed as u64, public_key_hash: [seed; 32], recovery: None }],
             witnesses: vec![TxWitness { signature: vec![seed; 64], public_key: vec![seed; 64] }],
         }
+    }
+
+    #[test]
+    fn a_child_put_back_before_its_parent_is_still_mined() {
+        let mut mp = QuantumMempool::new();
+        let p = tx(1, [1u8; 32]);
+        let c = tx(2, p.calculate_id());
+        mp.add_transaction(c.clone(), c.get_weight() * 10).unwrap();
+        mp.add_transaction(p.clone(), p.get_weight() * 10).unwrap();
+        let mined: Vec<_> = mp.get_txs_for_mining().iter().map(|t| t.calculate_id()).collect();
+        assert_eq!(mined, [p.calculate_id(), c.calculate_id()]);
+        mp.remove_with_descendants(&HashSet::from([p.calculate_id()]));
+        assert!(mp.tx_pool.is_empty() && mp.spent_outpoints.is_empty());
     }
 
     #[test]

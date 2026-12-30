@@ -105,12 +105,21 @@ Because the RPC server binds strictly to loopback (`127.0.0.1:12001`) for securi
 | `POST /api/wallet_gen` | `{ "wallet_name": "vault1", "password": "..." }` | `{ success, message, address, mnemonic }` — creates AES-256-GCM encrypted keystore (`{datadir}/keystores/vault1.dat`) |
 | `POST /api/wallet_restore` | `{ "wallet_name": "vault1", "mnemonic": "12 words...", "password": "..." }` | `{ success, message, address, mnemonic: null }` |
 | `POST /api/wallet_unlock` | `{ "wallet_name": "vault1", "password": "..." }` | `{ success, message, address }` |
-| `POST /api/get_balance` | `{ "address": "qbtc1..." }` *(or wallet alias)* | `{ address, confirmed_sats, unconfirmed_sats, pending_sats, locked_sats, spendable_utxos, max_send_sats, max_send_fee_sats, max_send_inputs }` |
+| `POST /api/get_balance` | `{ "address": "qbtc1..." }` *(or wallet alias)* | `{ address, confirmed_sats, unconfirmed_sats, pending_sats, locked_sats, recoverable_sats, spendable_utxos, max_send_sats, max_send_fee_sats, max_send_inputs }` |
 | `POST /api/execute_transfer` | `{ "amount_qbtc": "10.5", "target_hex": "qbtc1...", "wallet_name": "vault1", "password": "..." }` | `{ success, message, tx_hash }` — signs with `ML-DSA-65`, validates against UTXO Actor, admits to mempool & broadcasts |
 | `POST /api/tx_status` | `{ "tx_hash": "<64-char-hex>" }` | `{ "status": "PENDING" \| "UNKNOWN_OR_MINED" \| "INVALID_HASH" }` |
 | `POST /api/get_block` | `{ "height": 32660 }` | Full block header (`timestamp`, `previous_hash`, `merkle_root`, `commit_merkle_root`, `nonce`, `target`) + `transactions[]` (`txid`, `inputs[]`, `outputs[{ value_sats, address_hash }]`, `is_quantum_secured`, `witness_size_bytes`). *Note: `address_hash` is the 32-byte hex `public_key_hash`, convertible 1:1 to `qbtc1...` via Bech32m (`hrp = "qbtc"`).* |
 | `POST /api/get_block_template` | `{ "miner_address": "qbtc1..." }` | `{ previous_hash, current_height, target, transactions }` (Coinbase pre-inserted at index `0`) |
 | `POST /api/submit_block` | `{ "block": { ... } }` | `{ success, message, tx_hash }` (`tx_hash` returns accepted block hash hex) |
+
+### Deposits With a Recovery Key
+The sender of an output may name a recovery key for it. If the receiver has not moved the coins by `spendable_from_height`, the holder of that key can take them. When the key is not one of the receiving wallet's own, the coins are only safe once they have been moved, so do not credit such a deposit as it arrives:
+
+* `getbalance`, `getreceivedbyaddress` and `listreceivedbyaddress` leave these outputs out, and payouts never spend them. `getbalances` and `getwalletinfo` report them as `recoverable` and `recoverable_balance`, `POST /api/get_balance` as `recoverable_sats`.
+* `listunspent` returns them with `"safe": false`, `"recoverable_by_other": true` and a `recovery` object.
+* `gettransaction`, `listtransactions` and `listsinceblock` list them under the category `recoverable` instead of `receive`.
+* `POST /api/get_block`, `gettxout` and decoded transactions carry a `recovery` object on every output that has a recovery key. A gateway that scans blocks itself has to check it.
+* `qbtc_claimrecoverable` moves them to the wallet's primary address. Once that transaction confirms they are ordinary coins.
 
 ### 120-Byte Block Header Wire Layout (For Custom Stratum Gateways)
 ```text
