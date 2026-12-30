@@ -2,8 +2,15 @@
 // The format of L2 transactions on L1: custody outputs, tickets and the
 // envelope that carries proofs.
 //
-// Nothing here is called by consensus yet. The rules that use it activate at
+// No consensus rule uses this yet. Those that will activate at
 // L2_ACTIVATION_HEIGHT, which is not scheduled.
+
+pub mod pool;
+pub mod proof;
+pub mod rules;
+pub mod state;
+#[cfg(test)]
+pub(crate) mod testkit;
 
 use sha2::{Digest, Sha256};
 
@@ -78,7 +85,7 @@ pub struct Envelope {
     /// Logarithm of the trace height of the proof, where the kind has one.
     pub log_height: u8,
     pub payload: Vec<u8>,
-    /// Published so that anyone can rebuild the L2 state.
+    /// Not used, and empty in every valid transaction.
     pub data: Vec<u8>,
 }
 
@@ -118,6 +125,53 @@ impl Envelope {
             payload: bytes[HEADER_LEN..].to_vec(),
             data: witness.public_key.clone(),
         }))
+    }
+}
+
+/// Whether the transaction is one for the L2 rules, well formed or not.
+pub fn is_l2(tx: &Transaction) -> bool {
+    tx.witnesses.len() == tx.inputs.len() + 1
+        && tx.witnesses[tx.inputs.len()].signature.starts_with(MAGIC)
+}
+
+/// What an L2 transaction claims to do, or None for any other.
+pub fn kind(tx: &Transaction) -> Option<Kind> {
+    if !is_l2(tx) {
+        return None;
+    }
+    Kind::from_byte(*tx.witnesses[tx.inputs.len()].signature.get(4)?)
+}
+
+/// The key that signs a refund, from the ticket it shows.
+pub fn refund_key(tx: &Transaction) -> Option<[u8; 32]> {
+    if kind(tx)? != Kind::Refund {
+        return None;
+    }
+    match Ticket::from_preimage(&Envelope::of(tx).ok()??.payload).ok()? {
+        Ticket::Deposit { refund_pkh, .. } | Ticket::Force { refund_pkh, .. } => Some(refund_pkh),
+    }
+}
+
+/// Things only one transaction in a block can do, though their inputs differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Genesis,
+    /// The account's one open forced exit.
+    Force(u32),
+}
+
+/// The slot a transaction takes, read without decoding its proof.
+pub fn slot(tx: &Transaction) -> Option<Slot> {
+    let kind = kind(tx)?;
+    let bytes = &tx.witnesses[tx.inputs.len()].signature;
+    match kind {
+        Kind::Genesis => Some(Slot::Genesis),
+        // The account's index follows the root.
+        Kind::Force => {
+            let at = HEADER_LEN + 32;
+            Some(Slot::Force(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)))
+        }
+        _ => None,
     }
 }
 
@@ -189,6 +243,15 @@ impl Ticket {
             }
         }
         out
+    }
+
+    /// Length of the preimage at the start of `bytes`, by its tag.
+    fn preimage_len(bytes: &[u8]) -> Result<usize, &'static str> {
+        match bytes.get(..8) {
+            Some(tag) if tag == DEPOSIT_TAG => Ok(DEPOSIT_PREIMAGE_LEN),
+            Some(tag) if tag == FORCE_TAG => Ok(FORCE_PREIMAGE_LEN),
+            _ => Err("L2: not a ticket preimage."),
+        }
     }
 
     /// Reads a preimage, accepting only what `to_preimage` writes.

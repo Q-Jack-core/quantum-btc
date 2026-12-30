@@ -147,6 +147,56 @@ macro_rules! println {
     };
 }
 
+/// An amount in QBTC as typed, in satoshis. Anything unclear is refused: zero,
+/// more than eight decimals, a comma, a sign.
+fn parse_cli_amount(text: &str) -> Option<u64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) || fraction.len() > 8 {
+        return None;
+    }
+    let sats = format!("{whole}{fraction:0<8}").parse::<u64>().ok()?;
+    (quantum_btc::utxo::DUST_LIMIT..=quantum_btc::utxo::MAX_MONEY).contains(&sats).then_some(sats)
+}
+
+/// A public key hash typed as 64 hex digits. A wrong digit must not turn into
+/// some other address: coins sent there are gone.
+fn parse_cli_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(hash)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn amounts_are_read_exactly_or_refused() {
+        assert_eq!(parse_cli_amount("1"), Some(100_000_000));
+        assert_eq!(parse_cli_amount("1.5"), Some(150_000_000));
+        assert_eq!(parse_cli_amount(".5"), Some(50_000_000));
+        assert_eq!(parse_cli_amount("0.00000546"), Some(546));
+        for wrong in ["", ".", "0", "0.00000001", "1,5", "-1", "+1", "1.5x", "1.123456789", "1.2.3", "99999999999999999999", "21000001"] {
+            assert_eq!(parse_cli_amount(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_hash_is_no_address() {
+        let good = "ab".repeat(32);
+        assert_eq!(parse_cli_hash(&good), Some([0xAB; 32]));
+        assert_eq!(parse_cli_hash(&good.replacen('b', "g", 1)), None);
+        assert_eq!(parse_cli_hash(&good[1..]), None);
+        assert_eq!(parse_cli_hash(&"é".repeat(32)), None);
+    }
+}
+
 const MAX_PEERS: usize = 50;
 const MAX_REORG_DEPTH: u64 = 864000;
 
@@ -267,7 +317,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for item in drop_iter {
             if let Ok((key, _)) = item {
                 // Absolute namespace isolation: Target UTXO data, strictly avoid SYS_ metadata.
-                if key.starts_with(b"UTXO_") {
+                if storage::is_rebuilt_by_rescan(&key) {
                     wipe_batch.delete(&key);
                     drop_count += 1;
                     wipe_cursor += 1;
@@ -304,8 +354,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         for i in 0..total_blocks {
             let block_hash = &chain[i];
-            if let Some(block) = storage.get_block_by_hash(block_hash, true) {
+            // The L2 rules read the envelope, which is a witness.
+            let core_only = (i as u64) < quantum_btc::config::L2_ACTIVATION_HEIGHT;
+            if let Some(block) = storage.get_block_by_hash(block_hash, core_only) {
                 if let Ok(undo_log) = virgin_state.process_block(&block, i as u64, true) {
+                    storage::put_l2_change(&mut flush_batch, i as u64, block_hash, &undo_log);
                     for op in &undo_log.newly_created_outpoints {
                         if let Some(record) = virgin_state.unspent_outputs.get(op) {
                             let mut utxo_key = b"UTXO_".to_vec();
@@ -852,6 +905,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         safe_lock!(mempool_worker).atomic_sweep(&incoming_block.transactions);
+                        quantum_btc::l2::pool::reconcile_blocking(
+                            &utxo_tx_worker,
+                            &mempool_worker,
+                            incoming_height + 1,
+                        );
 
                         //  Broadcast AFTER physical write completes (Main Path).
                         // Ensures normal blocks mined locally are announced to the global network.
@@ -910,11 +968,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             for orphan in recovered_orphans {
                                 let o_height = storage_worker.get_chain_list().len() as u64;
 
-                                if let Err(e) = crate::consensus::verify_checkpoint(
+                                // It was set aside before anything could be checked,
+                                // for want of its parent.
+                                let mut past_timestamps = Vec::with_capacity(11);
+                                let mut ancestor = current_cascade_hash;
+                                while let Some(idx) = storage_worker.get_block_index(&ancestor).filter(|_| past_timestamps.len() < 11) {
+                                    past_timestamps.push(idx.header.timestamp);
+                                    ancestor = idx.header.previous_hash;
+                                }
+                                let required = consensus::ConsensusEngine::required_target(
+                                    anchor_time_worker.load(Ordering::Relaxed),
+                                    anchor_target_worker.load(Ordering::Relaxed),
+                                    current_latest.header.timestamp,
                                     o_height,
-                                    &orphan.calculate_hash(),
-                                ) {
-                                    tracing::error!("[ERROR] Consensus: Orphan block rejected by checkpoint during cascade recovery: {}", e);
+                                );
+                                if let Err(e) = consensus::ConsensusEngine::verify_before_connect(&orphan, o_height, required, &past_timestamps) {
+                                    tracing::error!("[ERROR] Consensus: Orphan block rejected during cascade recovery: {}", e);
                                     continue;
                                 }
 
@@ -969,6 +1038,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         if cascade_count > 0 {
+                            quantum_btc::l2::pool::reconcile_blocking(
+                                &utxo_tx_worker,
+                                &mempool_worker,
+                                storage_worker.get_chain_list().len() as u64,
+                            );
                             // UTXO state already atomically flushed per recovered orphan.
                             println!(
                                 "[INFO] Sync: Reassembled {} orphan blocks via atomic pipeline.",
@@ -1082,6 +1156,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         safe_lock!(mempool_worker).atomic_sweep(&incoming_block.transactions);
+                        quantum_btc::l2::pool::reconcile_blocking(
+                            &utxo_tx_worker,
+                            &mempool_worker,
+                            incoming_height + 1,
+                        );
 
                         //  Broadcast AFTER physical write completes.
                         // Ensures remote nodes will find the block in RocksDB when they ask for it.
@@ -1234,6 +1313,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rt_handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             while flag_clone.load(Ordering::SeqCst) {
+                // Taken before the tip is read, so that a block arriving while
+                // the template is built is not missed.
+                let tip_moved = engine_idle_notify_clone.notified();
                 let previous_hash = safe_lock!(latest_block_clone).calculate_hash();
                 let current_height = storage_clone.get_chain_list().len() as u64;
 
@@ -1283,7 +1365,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = daemon_cmd_tx_clone.send(miner::MinerCommand::Mine(template));
                 miner::PENDING_CMD.store(true, Ordering::Relaxed);
 
-                engine_idle_notify_clone.notified().await;
+                tip_moved.await;
             }
         });
     }
@@ -1389,6 +1471,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             rt_handle.spawn(async move {
                                 while flag_clone.load(Ordering::SeqCst) {
+                                    // Taken before the tip is read, so that a block arriving
+                                    // while the template is built is not missed.
+                                    let tip_moved = engine_idle_notify_clone.notified();
                                     let previous_hash =
                                         safe_lock!(latest_block_clone).calculate_hash();
                                     let current_height =
@@ -1443,7 +1528,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .send(quantum_btc::miner::MinerCommand::Mine(template));
                                     quantum_btc::miner::PENDING_CMD.store(true, Ordering::Relaxed);
 
-                                    engine_idle_notify_clone.notified().await;
+                                    tip_moved.await;
                                 }
                                 println!("[INFO] Miner: Auto-mine process terminated.");
                             });
@@ -1686,8 +1771,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             resp: resp_tx,
                         });
                         // Receive decoupled parameters ensuring strict mempool isolation.
-                        let (mature, pending, locked) =
-                            resp_rx.blocking_recv().unwrap_or((0, 0, 0));
+                        let (balance, pending) = resp_rx.blocking_recv().unwrap_or_default();
+                        let (mature, locked) = (balance.mature, balance.locked);
 
                         println!(
                             "[INFO] Vault: Balance for Alias '{}' ({}):",
@@ -1712,6 +1797,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "  Locked (Coinbase)    : {:.8} QBTC",
                             locked as f64 / 100_000_000.0
                         );
+                        if balance.recoverable > 0 {
+                            println!(
+                                "  Recoverable          : {:.8} QBTC (the sender can take this back; claim it with qbtc_claimrecoverable)",
+                                balance.recoverable as f64 / 100_000_000.0
+                            );
+                        }
                     } else {
                         println!("[ERROR] Wallet: No keystore found for '{}'.", wallet_name);
                     }
@@ -1774,22 +1865,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &password,
                     ) {
                         Ok(my_wallet) => {
-                            let amount_atomic: u64 = if let Some(dot_idx) = amount_str.find('.') {
-                                let mut int_part = amount_str[..dot_idx].to_string();
-                                let mut frac_part = amount_str[dot_idx + 1..].to_string();
-                                if frac_part.len() > 8 {
-                                    frac_part.truncate(8);
-                                }
-                                while frac_part.len() < 8 {
-                                    frac_part.push('0');
-                                }
-                                int_part.push_str(&frac_part);
-                                int_part.parse().unwrap_or(0)
-                            } else {
-                                amount_str
-                                    .parse::<u64>()
-                                    .unwrap_or(0)
-                                    .saturating_mul(100_000_000)
+                            let Some(amount_atomic) = parse_cli_amount(amount_str) else {
+                                println!("[ERROR] Transfer: '{}' is not an amount that can be sent.", amount_str);
+                                continue;
                             };
                             let amount_qbtc = amount_atomic as f64 / 100_000_000.0;
 
@@ -1827,12 +1905,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 println!(
                                     "[WARN] Transfer: Raw hex used. Checksum validation bypassed."
                                 );
-                                for i in 0..32 {
-                                    target_hash[i] =
-                                        u8::from_str_radix(&recipient_hex[i * 2..i * 2 + 2], 16)
-                                            .unwrap_or(0);
+                                if let Some(hash) = parse_cli_hash(recipient_hex) {
+                                    target_hash = hash;
+                                    is_valid_target = true;
                                 }
-                                is_valid_target = true;
                             }
 
                             if !is_valid_target {
@@ -2191,9 +2267,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 //  FIX: Mempool Bottomless Pit Protection (OOM).
                 // ML-DSA-65 signatures are exceptionally heavy. Enforce absolute physical cap of 10,000 txs (approx ~300MB).
-                if mempool_guard.tx_pool.len() > 10000 {
-                    tracing::warn!("[WARN] Watchdog: Mempool physical memory redline crossed (>10,000 txs). Executing emergency wipe to prevent OOM.");
-                    mempool_guard.clear_pool();
+                // The cheapest go first. Emptying the pool would let anyone clear
+                // everybody's transactions out of it by sending enough small ones.
+                let dropped = mempool_guard.trim_to(10_000);
+                if dropped > 0 {
+                    tracing::warn!("[WARN] Watchdog: Mempool over 10,000 txs. Dropped the {} with the lowest fee rates.", dropped);
                 }
                 drop(mempool_guard);
 
@@ -2792,6 +2870,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         continue;
                                                     }
 
+                                                    if storage.is_invalid(&hash, &header.previous_hash) {
+                                                        continue;
+                                                    }
+                                                    // The target a header declares proves nothing: without this,
+                                                    // headers that cost no work fill the index and the disk.
+                                                    if let Some(prev) = prev_idx_opt.as_ref().filter(|_| incoming_height >= quantum_btc::config::CONSENSUS_HARDFORK_V2_HEIGHT) {
+                                                        let required = consensus::ConsensusEngine::required_target(
+                                                            genesis_anchor_time.load(Ordering::Relaxed),
+                                                            genesis_anchor_target.load(Ordering::Relaxed),
+                                                            prev.header.timestamp,
+                                                            incoming_height,
+                                                        );
+                                                        if header.target != required {
+                                                            tracing::warn!("[WARN] Sync: Header with a wrong target ignored.");
+                                                            continue;
+                                                        }
+                                                    }
+
                                                     let existing_idx = storage.get_block_index(&hash);
                                                     if existing_idx.is_none() {
                                                         // Penetrate physical bounds by probing the ephemeral overlay first.
@@ -2872,9 +2968,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let mut fully_assembled_blocks = Vec::new();
                                         // Defer initialization to prevent unused assignment warnings.
                                         let responder_str: String;
+                                        // The peer on the other end of the connection. The name inside
+                                        // the message is whatever the sender wrote, and going by it let
+                                        // one peer get another one banned.
+                                        let responder = peer.to_string();
 
                                         match response {
-                                            crate::network::SyncResponse::DataResponse { blocks, responder } => {
+                                            crate::network::SyncResponse::DataResponse { blocks, responder: _ } => {
                                                 if blocks.is_empty() {
                                                     // Peer returned empty payload; trigger failover rescue to prevent 15s freeze
                                                     match block_tracker.on_network_failure(&request_id) {
@@ -2917,7 +3017,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 fully_assembled_blocks = blocks;
                                                 responder_str = responder;
                                             }
-                                            crate::network::SyncResponse::CompactBlockResponse { compact_block: cb_opt, responder } => {
+                                            crate::network::SyncResponse::CompactBlockResponse { compact_block: cb_opt, responder: _ } => {
 
                                                 if cb_opt.is_none() {
                                                     // Deterministic staggered failover: give relay peer 300ms to finish block verification
@@ -3005,7 +3105,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             final_txs.push(tx);
                                                         }
                                                     }
-                                                    fully_assembled_blocks.push(Block { header: compact_block.header, transactions: final_txs });
+                                                    let assembled = Block { header: compact_block.header, transactions: final_txs };
+                                                    // A transaction from our mempool can have the right id and another
+                                                    // valid signature than the one in the block. That is nobody's
+                                                    // fault, so ask for the block itself.
+                                                    if !consensus::ConsensusEngine::verify_merkle_root(&assembled)
+                                                        || !consensus::ConsensusEngine::verify_witness_commitment(&assembled)
+                                                    {
+                                                        tracing::info!("[INFO] Sync: Compact block did not add up. Requesting it in full.");
+                                                        let req = crate::network::SyncRequest::GetData {
+                                                            hashes: vec![actual_block_hash],
+                                                            requester: local_peer_id.to_string(),
+                                                            mode: crate::network::SyncMode::Full,
+                                                        };
+                                                        let req_id = swarm.behaviour_mut().req_resp.send_request(&peer, req);
+                                                        block_tracker.register_full_request(req_id, actual_block_hash);
+                                                        continue;
+                                                    }
+                                                    fully_assembled_blocks.push(assembled);
                                                     block_tracker.on_block_saved(&actual_block_hash);
                                                     responder_str = responder;
                                                 } else {
@@ -3017,8 +3134,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     continue;
                                                 }
                                             }
-                                            crate::network::SyncResponse::BlockTxnResponse { block_hash, transactions, responder } => {
-                                                if transactions.len() > 650 {
+                                            crate::network::SyncResponse::BlockTxnResponse { block_hash, transactions, responder: _ } => {
+                                                // No more than the block has. A fixed number here punished
+                                                // peers for answering in full about a large block.
+                                                let Some(most) = pending_compact_blocks.get(&block_hash).map(|(cb, _)| cb.short_ids.len() + 1) else { continue; };
+                                                if transactions.len() > most {
                                                     if let Ok(peer_id) = responder.parse::<libp2p::PeerId>() {
                                                         if safe_lock!(reputation).report_offense(&peer_id, NetworkOffense::MalformedData) {
                                                             let _ = swarm.disconnect_peer_id(peer_id);
@@ -3057,13 +3177,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         continue;
                                                     }
 
-                                                    fully_assembled_blocks.push(Block { header: cb.header, transactions: final_txs });
+                                                    let assembled = Block { header: cb.header, transactions: final_txs };
+                                                    // A transaction from our mempool can have the right id and another
+                                                    // valid signature than the one in the block. That is nobody's
+                                                    // fault, so ask for the block itself.
+                                                    if !consensus::ConsensusEngine::verify_merkle_root(&assembled)
+                                                        || !consensus::ConsensusEngine::verify_witness_commitment(&assembled)
+                                                    {
+                                                        tracing::info!("[INFO] Sync: Compact block did not add up. Requesting it in full.");
+                                                        let req = crate::network::SyncRequest::GetData {
+                                                            hashes: vec![block_hash],
+                                                            requester: local_peer_id.to_string(),
+                                                            mode: crate::network::SyncMode::Full,
+                                                        };
+                                                        let req_id = swarm.behaviour_mut().req_resp.send_request(&peer, req);
+                                                        block_tracker.register_full_request(req_id, block_hash);
+                                                        continue;
+                                                    }
+                                                    fully_assembled_blocks.push(assembled);
                                                     block_tracker.on_block_saved(&block_hash);
                                                     responder_str = responder;
                                                 } else { continue; }
                                             }
 
-                                            crate::network::SyncResponse::MempoolTxResponse { tx, responder } => {
+                                            crate::network::SyncResponse::MempoolTxResponse { tx, responder: _ } => {
                                                 if let Some(tx) = tx {
                                                     let tx_hash = tx.calculate_id();
                                                     /*  Tracker already cleared by global response handler. */
@@ -3077,6 +3214,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     let p2p_tx_worker = p2p_tx.clone();
 
                                                     network_tasks.spawn(async move {
+                                                        // An L2 transaction leaves some inputs unsigned, so it has a path of its own.
+                                                        if quantum_btc::l2::is_l2(&tx) {
+                                                            use quantum_btc::l2::pool::{admit, Refusal};
+                                                            let next_height = || storage_worker.get_chain_list().len() as u64;
+                                                            let offense = match admit(&utxo_tx_worker, &mempool_worker, next_height, tx).await {
+                                                                Ok(fee) => {
+                                                                    tracing::info!("[INFO] Mempool: Pulled L2 transaction validated and admitted with fee {}.", fee);
+                                                                    let _ = p2p_tx_worker.send(crate::network::NetworkPayload::TransactionInv(tx_hash)).await;
+                                                                    return;
+                                                                }
+                                                                Err(Refusal::Malformed(e)) => { tracing::warn!("[WARN] Security: {}", e); NetworkOffense::MalformedData }
+                                                                Err(Refusal::Invalid(e)) => { tracing::warn!("[WARN] Security: {}", e); NetworkOffense::InvalidSignature }
+                                                                Err(e) => { tracing::debug!("[DEBUG] Mempool: L2 transaction dropped: {}", e); return; }
+                                                            };
+                                                            if let Ok(peer_id) = responder.parse::<libp2p::PeerId>() {
+                                                                if safe_lock!(reputation_worker).report_offense(&peer_id, offense) {
+                                                                    let _ = swarm_cmd_tx_worker.send(SwarmCommand::BanAndDisconnect(peer_id)).await;
+                                                                }
+                                                            }
+                                                            return;
+                                                        }
+
                                                         //  FIX: Offload heavy ML-DSA-65 crypto verification to Tokio blocking thread
                                                         let tx_for_crypto = tx.clone();
                                                         let tx_hash_for_crypto = tx_hash;
@@ -3196,6 +3355,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let mut local_block_cache = std::collections::HashMap::new();
 
                                             for b in &blocks {
+                                                if storage_clone.is_invalid(&b.calculate_hash(), &b.header.previous_hash) {
+                                                    continue;
+                                                }
                                                 // Strict topological derivation resolving physical and ephemeral bounds.
                                                 // Prevents checkpoint bypass via map_or(0) and eliminates redundant orphan checks.
                                                 let eval_height = if b.header.previous_hash == [0u8; 32] {
@@ -3407,32 +3569,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         return None;
                                                     }
 
+                                                    // Our own blocks, from the tip down, with all it takes to undo them and
+                                                    // to put them back. Collected first: a missing record must stop the
+                                                    // reorganisation before it starts.
+                                                    let mut ours = Vec::new();
+                                                    for h in (lca_height + 1..=current_height).rev() {
+                                                        let hash = local_chain[h as usize];
+                                                        let (Some(undo), Some(block)) = (storage_clone.get_undo_log(h, &hash), storage_clone.get_block_by_hash(&hash, false)) else {
+                                                            tracing::error!("[ERROR] Consensus: No undo record for our block at height {}. Keeping the current chain.", h);
+                                                            return None;
+                                                        };
+                                                        ours.push((undo, block));
+                                                    }
+
                                                     // Step 3: Disconnect Phase (Undo state down to Lowest Common Ancestor).
                                                     let mut rollback_h = current_height;
-                                                    while rollback_h > lca_height {
-                                                        let hash_to_kill = local_chain[rollback_h as usize];
-                                                        if let Some(undo_log) = storage_clone.get_undo_log(rollback_h, &hash_to_kill) {
-                                                            // Route Disconnect via Actor Channel.
-                                                            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-                                                            let _ = utxo_tx_worker_clone.blocking_send(utxo::UtxoCommand::DisconnectBlock { undo_log, resp: resp_tx });
-                                                            if let Err(e) = resp_rx.blocking_recv().unwrap_or(Err("Actor Channel Closed")) {
-                                                                tracing::error!("[ERROR] Fatal: UTXO disconnect failed during atomic reorg: {}. Node halting.", e);
-                                                                std::process::exit(1); // Failsafe shutdown to prevent state corruption.
-                                                            }
+                                                    for (undo_log, killed_block) in &ours {
+                                                        // Route Disconnect via Actor Channel.
+                                                        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                                                        let _ = utxo_tx_worker_clone.blocking_send(utxo::UtxoCommand::DisconnectBlock { undo_log: undo_log.clone(), resp: resp_tx });
+                                                        if let Err(e) = resp_rx.blocking_recv().unwrap_or(Err("Actor Channel Closed")) {
+                                                            tracing::error!("[ERROR] Fatal: UTXO disconnect failed during atomic reorg: {}. Node halting.", e);
+                                                            std::process::exit(1); // Failsafe shutdown to prevent state corruption.
+                                                        }
 
-                                                            // Recover valid transactions from disconnected blocks during deep Nakamoto reorg.
-                                                            if let Some(killed_block) = storage_clone.get_block_by_hash(&hash_to_kill, false) {
-                                                                let mut mempool_guard = safe_lock!(mempool_clone);
-                                                                for tx in killed_block.transactions.into_iter().skip(1) {
-                                                                    // MAINNET FIX: Eradicate percentage-based fake fees during Deep Reorg.
-                                                                    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-                                                                    let _ = utxo_tx_worker_clone.blocking_send(quantum_btc::utxo::UtxoCommand::ValidateMempoolTx { tx: tx.clone(), current_height: rollback_h, crypto_pre_verified: true, resp: resp_tx });
-                                                                    if let Ok(Ok(exact_fee)) = resp_rx.blocking_recv() {
-                                                                        let _ = mempool_guard.add_transaction(tx, exact_fee);
-                                                                    }
-                                                                }
+                                                        // Recover valid transactions from disconnected blocks during deep Nakamoto reorg.
+                                                        let mut mempool_guard = safe_lock!(mempool_clone);
+                                                        for tx in killed_block.transactions.iter().skip(1) {
+                                                            // MAINNET FIX: Eradicate percentage-based fake fees during Deep Reorg.
+                                                            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                                                            let _ = utxo_tx_worker_clone.blocking_send(quantum_btc::utxo::UtxoCommand::ValidateMempoolTx { tx: tx.clone(), current_height: rollback_h, crypto_pre_verified: true, resp: resp_tx });
+                                                            if let Ok(Ok(exact_fee)) = resp_rx.blocking_recv() {
+                                                                let _ = mempool_guard.add_transaction(tx.clone(), exact_fee);
                                                             }
                                                         }
+                                                        drop(mempool_guard);
                                                         rollback_h -= 1;
                                                     }
 
@@ -3449,6 +3620,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                                     //  FIX: High-Pressure Container and Sensors
                                                     let mut batch_instructions = Vec::new();
+                                                    // What undoes the branch again, should one of its blocks turn out invalid.
+                                                    let mut applied = Vec::new();
                                                     let mut current_batch_size = 0usize;
 
                                                     for hash_to_apply in &connect_path {
@@ -3468,6 +3641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                                             match resp_rx.blocking_recv().unwrap_or(Err("Actor Channel Closed")) {
                                                                 Ok(undo_log) => {
+                                                                    applied.push(undo_log.clone());
                                                                     let prev_hash = b_apply.header.previous_hash;
                                                                     let current_work = storage_clone.get_block_index(&prev_hash).map(|idx| idx.chain_work).unwrap_or(0);
                                                                     let new_accumulated_work = current_work.saturating_add(b_apply.header.get_block_proof());
@@ -3508,6 +3682,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                     //  FIX: Smart Reorg Firewall. Prevent banning honest nodes sending fork blocks.
                                                                     let err_str = e.to_string().to_lowercase();
                                                                     tracing::warn!("[WARN] Consensus: Block state transition failed during reorg: {}", e);
+                                                                    if e != "Actor Channel Closed" {
+                                                                        storage_clone.mark_invalid(&b_apply);
+                                                                    }
 
                                                                     if err_str.contains("signature") || err_str.contains("merkle") {
                                                                         if let Ok(bad_peer) = responder_str.parse::<libp2p::PeerId>() {
@@ -3548,10 +3725,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         }
                                                     } else {
                                                         storage_clone.purge_staged_data();
+
+                                                        // Back to the chain we had, in memory and on disk. Blocks of the
+                                                        // branch may have been written already.
+                                                        for undo_log in applied.into_iter().rev() {
+                                                            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                                                            let _ = utxo_tx_worker_clone.blocking_send(utxo::UtxoCommand::DisconnectBlock { undo_log, resp: resp_tx });
+                                                            if let Err(e) = resp_rx.blocking_recv().unwrap_or(Err("Actor Channel Closed")) {
+                                                                tracing::error!("[ERROR] Fatal: Could not leave an invalid branch: {}. Node halting.", e);
+                                                                std::process::exit(1);
+                                                            }
+                                                        }
+                                                        if storage_clone.get_chain_list().len() as u64 > lca_height + 1 {
+                                                            storage_clone.rollback_chain(lca_height as usize);
+                                                        }
+                                                        let restored = ours.len();
+                                                        for (height, (_, block)) in (lca_height + 1..).zip(ours.into_iter().rev()) {
+                                                            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                                                            let _ = utxo_tx_worker_clone.blocking_send(utxo::UtxoCommand::ApplyBlock {
+                                                                block: block.clone(),
+                                                                height,
+                                                                is_historical: height < quantum_btc::config::WITNESS_COMMITMENT_ACTIVATION_HEIGHT,
+                                                                resp: resp_tx,
+                                                            });
+                                                            let undo_log = match resp_rx.blocking_recv().unwrap_or(Err("Actor Channel Closed")) {
+                                                                Ok(undo_log) => undo_log,
+                                                                Err(e) => {
+                                                                    tracing::error!("[ERROR] Fatal: Could not restore our block at height {}: {}. Node halting.", height, e);
+                                                                    std::process::exit(1);
+                                                                }
+                                                            };
+                                                            let work = storage_clone.get_block_index(&block.header.previous_hash).map_or(0, |idx| idx.chain_work)
+                                                                .saturating_add(block.header.get_block_proof());
+                                                            let (snap_tx, snap_rx) = tokio::sync::oneshot::channel();
+                                                            let _ = utxo_tx_worker_clone.blocking_send(utxo::UtxoCommand::GetSnapshot { resp: snap_tx });
+                                                            let utxo_snap = snap_rx.blocking_recv().unwrap();
+                                                            storage_clone.commit_state_transition(block.clone(), height, &undo_log, &utxo_snap, work);
+                                                            safe_lock!(mempool_clone).atomic_sweep(&block.transactions);
+                                                        }
+                                                        quantum_btc::l2::pool::reconcile_blocking(
+                                                            &utxo_tx_worker_clone,
+                                                            &mempool_clone,
+                                                            storage_clone.get_chain_list().len() as u64,
+                                                        );
+                                                        tracing::info!("[INFO] Consensus: Left an unusable branch and restored {} of our blocks.", restored);
                                                     }
                                                     // Step 6: Finalize switch to superior chain.
                                                     if reorg_success {
                                                             progress_made = true;
+                                                            quantum_btc::l2::pool::reconcile_blocking(
+                                                                &utxo_tx_worker_clone,
+                                                                &mempool_clone,
+                                                                storage_clone.get_chain_list().len() as u64,
+                                                            );
                                                         //  FIX: Topology-Aware Async Snapshot Reconciliation
                                                         /*  Mempool Poisoning Defense.
                                                            If the Reorg is deeper than 10 blocks, Coinbase maturities and physical UTXO
@@ -3625,7 +3851,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let vault_guard = storage_clone.vault.read().unwrap();
                                             let tree = &vault_guard.map_block_index;
 
-                                            if let Some(best_idx) = tree.values().max_by_key(|idx| (idx.chain_work, std::cmp::Reverse(idx.block_hash))) {
+                                            if let Some(best_idx) = tree.values().filter(|idx| !vault_guard.invalid_blocks.contains(&idx.block_hash)).max_by_key(|idx| (idx.chain_work, std::cmp::Reverse(idx.block_hash))) {
                                                 let mut path = Vec::new();
                                                 let mut curr_hash = best_idx.block_hash;
 

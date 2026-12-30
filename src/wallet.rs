@@ -849,6 +849,20 @@ mod hardening_tests {
         Mnemonic::from_entropy(&[b; 16]).unwrap().to_string()
     }
 
+    /// A phrase has to give the same keys for ever. The generator behind them is
+    /// rand's StdRng, which may change with a new version of the crate, and then
+    /// nobody could restore a wallet from its words.
+    #[test]
+    fn a_phrase_gives_the_addresses_it_always_did() {
+        let w = QuantumWallet::restore_from_mnemonic(&phrase_from_byte(0x11)).unwrap();
+        let got: Vec<String> = (0..3).map(|i| QuantumWallet::pk_to_address(&w.derive_keypair_at(i).unwrap().0)).collect();
+        assert_eq!(got, [
+            "qbtc1yahq67j6ta4z3vwmy26s08vl5qtvcep04v99p2g04emevdv9kzaspl6ykm",
+            "qbtc1v0ggfq6zujr5qe0s2jvs9p7zcr5nm4x7m9wnenl0k3fn8a4ssxus0c5lw9",
+            "qbtc1y7e59sdqhfskqx0m8zxaf9tnpcwk9qp9lm8tndndxe38xlqg2hwqga9qka",
+        ]);
+    }
+
     #[test]
     fn index_zero_preserves_legacy_address_and_keystore_format() {
         let dir = tempfile::tempdir().unwrap();

@@ -92,9 +92,9 @@ impl QuantumMempool {
         ((fee as u128 * 1_000_000) / weight.max(1) as u128) as u64
     }
 
-    // Phase 1: Bare-metal admission protocol.
-    // Enforces First-Seen-Safe rule. RBF is strictly prohibited.
-    pub fn add_transaction(&mut self, tx: Transaction, fee: u64) -> Result<(), MempoolError> {
+    /// The checks of `add_transaction` that change nothing, so that they can run
+    /// before anything expensive does.
+    pub fn would_admit(&self, tx: &Transaction, fee: u64) -> Result<(), MempoolError> {
         let tx_hash = tx.calculate_id();
 
         // L1 DEFENSE: Intercept zombie transactions to prevent memory rebounce.
@@ -130,6 +130,16 @@ impl QuantumMempool {
         if current_rate < crate::config::MIN_RELAY_FEE_RATE.saturating_mul(1_000_000) {
             return Err(MempoolError::FeeTooLow);
         }
+        Ok(())
+    }
+
+    // Phase 1: Bare-metal admission protocol.
+    // Enforces First-Seen-Safe rule. RBF is strictly prohibited.
+    pub fn add_transaction(&mut self, tx: Transaction, fee: u64) -> Result<(), MempoolError> {
+        self.would_admit(&tx, fee)?;
+        let tx_hash = tx.calculate_id();
+        let tx_weight = tx.get_weight();
+        let current_rate = Self::calculate_rate(fee, tx_weight);
 
         // O(1) Dynamic Eviction Protocol using BTreeSet
         while self.current_weight + tx_weight > Self::MAX_MEMPOOL_WEIGHT {
@@ -153,6 +163,17 @@ impl QuantumMempool {
             self.spent_outpoints.insert((input.previous_output_hash, input.vout));
             if self.tx_pool.contains_key(&input.previous_output_hash) {
                 self.child_index.entry(input.previous_output_hash).or_default().push(tx_hash);
+            }
+        }
+
+        // A reorganisation puts transactions back from the tip down, so a child
+        // can be here before its parent. Without the link the child would wait
+        // for the parent for ever.
+        if (0..tx.outputs.len() as u32).any(|vout| self.spent_outpoints.contains(&(tx_hash, vout))) {
+            for (child, entry) in &self.tx_pool {
+                for _ in entry.tx.inputs.iter().filter(|i| i.previous_output_hash == tx_hash) {
+                    self.child_index.entry(tx_hash).or_default().push(*child);
+                }
             }
         }
 
@@ -200,6 +221,18 @@ impl QuantumMempool {
             }
             self.evict_transaction_and_descendants(&hash);
         }
+    }
+
+    /// Drops the transactions with the lowest fee rates until no more than
+    /// `most` are left. Returns how many went.
+    pub fn trim_to(&mut self, most: usize) -> usize {
+        let before = self.tx_pool.len();
+        while self.tx_pool.len() > most {
+            let Some(lowest) = self.fee_index.first().cloned() else { break };
+            self.evict_transaction_and_descendants(&lowest.tx_hash);
+            self.fee_index.remove(&lowest);
+        }
+        before - self.tx_pool.len()
     }
 
     /// Empties the pool and every index that describes it. Tombstones are kept
@@ -251,6 +284,8 @@ impl QuantumMempool {
     pub fn get_txs_for_mining(&self) -> Vec<Transaction> {
         let mut valid_txs = Vec::new();
         let mut block_spent_utxos = HashSet::new();
+        // Two L2 transactions can exclude each other without sharing an input.
+        let mut l2_slots = HashSet::new();
         let mut current_block_weight: u64 = 480; // Block header reserved weight (120 * 4)
         let mut current_block_sigops: usize = 0;
         // Weight alone is not enough: ML-DSA witnesses are counted at 1 WU/byte,
@@ -305,8 +340,12 @@ impl QuantumMempool {
                     }
                 }
 
+                let slot = crate::l2::slot(&entry.tx);
+                is_conflict |= slot.is_some_and(|s| l2_slots.contains(&s));
+
                 if is_conflict { continue; }
 
+                l2_slots.extend(slot);
                 current_block_weight += tx_weight;
                 current_block_sigops += tx_sigops;
                 current_block_size += tx_size;
@@ -402,6 +441,20 @@ mod hardening_tests {
     fn fee_for(t: &Transaction, sats_per_wu: u64) -> u64 { t.get_weight() * sats_per_wu }
 
     #[test]
+    fn trimming_keeps_the_transactions_that_pay_most() {
+        let mut mp = QuantumMempool::new();
+        for i in 0..40u8 {
+            let t = tx(&[([i + 1; 32], 0)], 1, 100);
+            mp.add_transaction(t.clone(), fee_for(&t, 10 + (i as u64 * 7) % 40)).unwrap();
+        }
+        assert_eq!(mp.trim_to(50), 0);
+        assert_eq!(mp.trim_to(15), 25);
+        assert!(mp.tx_pool.values().all(|e| e.fee >= e.weight * 35));
+        assert_eq!((mp.fee_index.len(), mp.spent_outpoints.len()), (15, 15));
+        assert_eq!(mp.current_weight, mp.tx_pool.values().map(|e| e.weight).sum::<u64>());
+    }
+
+    #[test]
     fn rejects_fee_below_min_relay_rate() {
         let mut mp = QuantumMempool::new();
         let t = tx(&[([1u8; 32], 0)], 1, 3309);
@@ -464,6 +517,19 @@ mod validation_tests {
             outputs: vec![TxOut { value: seed as u64, public_key_hash: [seed; 32], recovery: None }],
             witnesses: vec![TxWitness { signature: vec![seed; 64], public_key: vec![seed; 64] }],
         }
+    }
+
+    #[test]
+    fn a_child_put_back_before_its_parent_is_still_mined() {
+        let mut mp = QuantumMempool::new();
+        let p = tx(1, [1u8; 32]);
+        let c = tx(2, p.calculate_id());
+        mp.add_transaction(c.clone(), c.get_weight() * 10).unwrap();
+        mp.add_transaction(p.clone(), p.get_weight() * 10).unwrap();
+        let mined: Vec<_> = mp.get_txs_for_mining().iter().map(|t| t.calculate_id()).collect();
+        assert_eq!(mined, [p.calculate_id(), c.calculate_id()]);
+        mp.remove_with_descendants(&HashSet::from([p.calculate_id()]));
+        assert!(mp.tx_pool.is_empty() && mp.spent_outpoints.is_empty());
     }
 
     #[test]

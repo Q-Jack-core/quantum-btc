@@ -21,7 +21,7 @@ use crate::block::{BlockHeader, BlockIndex};
 use crate::mempool::blind_box::MempoolError;
 use crate::network::NetworkPayload;
 use crate::storage::QuantumStorage;
-use crate::transaction::{OutPoint, Transaction, TxIn, TxOut};
+use crate::transaction::{OutPoint, RecoveryInfo, Transaction, TxIn, TxOut};
 use crate::utxo::{DUST_LIMIT, MAX_MONEY, UtxoCommand};
 use crate::wallet::QuantumWallet;
 
@@ -71,6 +71,24 @@ pub(super) struct UnlockedSession {
     pub(super) expires_at: Instant,
 }
 
+pub(super) fn recoveries_of(tx: &Transaction) -> Box<[(u32, RecoveryInfo)]> {
+    tx.outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(vout, out)| Some((vout as u32, out.recovery.clone()?)))
+        .collect()
+}
+
+/// `height` is where the output was confirmed, if it was.
+pub(super) fn recovery_to_json(recovery: &RecoveryInfo, height: Option<u64>) -> Value {
+    json!({
+        "key_hash": hex_encode(&recovery.recovery_hash),
+        "address": QuantumWallet::encode_qbtc_address(&recovery.recovery_hash),
+        "delay": recovery.recovery_delay,
+        "spendable_from_height": height.map(|h| crate::utxo::recoverable_from(h, recovery)),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct IndexedTx {
     pub(super) txid: [u8; 32],
@@ -81,6 +99,8 @@ pub(super) struct IndexedTx {
     pub(super) is_coinbase: bool,
     pub(super) inputs: Box<[OutPoint]>,
     pub(super) outputs: Box<[(u64, [u8; 32])]>,
+    /// The few outputs that name a recovery key, by position.
+    pub(super) recoveries: Box<[(u32, RecoveryInfo)]>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +218,7 @@ impl ChainTxIndex {
                         is_coinbase,
                         inputs,
                         outputs,
+                        recoveries: recoveries_of(tx),
                     },
                 );
                 block_txids.push(txid);
@@ -451,14 +472,20 @@ pub(super) fn is_coinbase_tx(tx: &Transaction) -> bool {
     tx.inputs.len() == 1 && tx.inputs[0].previous_output_hash == [0u8; 32]
 }
 
+/// Largest transaction the RPC reads: what fits in a template, which an L2
+/// batch may fill. Ordinary transactions keep the wallet's limit, checked once
+/// the kind is known.
+const MAX_RAW_TX_BYTES: u64 =
+    (crate::config::MAX_TEMPLATE_BLOCK_BYTES - crate::config::BLOCK_TEMPLATE_RESERVE_BYTES) as u64;
+
 pub(super) fn decode_raw_tx_bytes(raw: &[u8]) -> Result<Transaction, RpcErr> {
-    if raw.len() as u64 > crate::config::MAX_WALLET_TX_BYTES {
+    if raw.len() as u64 > MAX_RAW_TX_BYTES {
         return Err(RpcErr::new(RPC_DESERIALIZATION_ERROR, "Raw transaction exceeds maximum size limit"));
     }
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .reject_trailing_bytes()
-        .with_limit(crate::config::MAX_WALLET_TX_BYTES)
+        .with_limit(MAX_RAW_TX_BYTES)
         .deserialize::<Transaction>(raw)
         .map_err(|_| RpcErr::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))
 }
@@ -516,7 +543,7 @@ pub(super) fn tx_to_json(
         .map(|(n, out)| {
             let addr = QuantumWallet::encode_qbtc_address(&out.public_key_hash);
             let spk_hex = script_pubkey_hex(&out.public_key_hash);
-            json!({
+            let mut decoded = json!({
                 "value": sats_to_btc_value(out.value),
                 "value_sats": out.value,
                 "n": n,
@@ -528,7 +555,11 @@ pub(super) fn tx_to_json(
                     "address": addr,
                     "addresses": [addr],
                 }
-            })
+            });
+            if let Some(recovery) = &out.recovery {
+                decoded["recovery"] = recovery_to_json(recovery, None);
+            }
+            decoded
         })
         .collect();
 
@@ -543,6 +574,16 @@ pub(super) fn tx_to_json(
         "vin": vin,
         "vout": vout,
     });
+
+    if let Some(kind) = crate::l2::kind(tx) {
+        if let Some(map) = obj.as_object_mut() {
+            let envelope = &tx.witnesses[tx.inputs.len()].signature;
+            map.insert("l2".to_string(), json!({
+                "kind": format!("{kind:?}").to_lowercase(),
+                "envelope": hex_encode(envelope),
+            }));
+        }
+    }
 
     if let Some((bh, confs, btime)) = block_meta {
         if let Some(map) = obj.as_object_mut() {
@@ -592,6 +633,9 @@ fn connected_header_height(storage: &QuantumStorage, chain: &[[u8; 32]]) -> u64 
     }
     best_h
 }
+
+/// A tip older than this means that the node is still catching up.
+const MAX_TIP_AGE_SECS: u64 = 24 * 60 * 60;
 
 pub(super) fn is_node_in_ibd(state: &RpcState) -> bool {
     let chain = state.storage.get_chain_list();
@@ -647,6 +691,93 @@ pub(super) async fn sync_chain_index(ctx: &BitcoindRpcContext) {
     *write_guard = updated;
 }
 
+/// Admits an L2 transaction and announces it.
+async fn broadcast_l2(ctx: &BitcoindRpcContext, tx: Transaction) -> Result<[u8; 32], RpcErr> {
+    // Dust is refused where the sender chose the amount. The rules dictate the
+    // pool's, which can be zero, and what a batch or an exodus pays out.
+    let dictated = match crate::l2::kind(&tx) {
+        Some(crate::l2::Kind::Batch | crate::l2::Kind::Exodus) => tx.outputs.len(),
+        Some(crate::l2::Kind::Genesis) => 1,
+        _ => 0,
+    };
+    if tx.outputs.iter().skip(dictated).any(|o| o.value < DUST_LIMIT) {
+        return Err(RpcErr::new(RPC_VERIFY_REJECTED, "Output value below dust threshold (546 sats)"));
+    }
+    let txid = tx.calculate_id();
+    let storage = ctx.state.storage.clone();
+    let next_height = move || storage.get_chain_list().len() as u64;
+    use crate::l2::pool::{admit, Refusal};
+    match admit(&ctx.state.utxo_tx, &ctx.state.mempool, next_height, tx).await {
+        Ok(_) => {
+            let _ = ctx.state.p2p_tx.send(NetworkPayload::TransactionInv(txid)).await;
+            Ok(txid)
+        }
+        Err(Refusal::Mempool(MempoolError::AlreadyExists)) => {
+            Err(RpcErr::new(RPC_VERIFY_ALREADY_IN_CHAIN, "Transaction already in mempool"))
+        }
+        Err(Refusal::Unavailable) => Err(RpcErr::new(RPC_INTERNAL_ERROR, "UTXO actor unavailable")),
+        Err(e) => Err(RpcErr::new(RPC_VERIFY_REJECTED, e.to_string())),
+    }
+}
+
+/// What a sequencer or an exiting user needs to know to build a transaction.
+async fn l2_info(ctx: &BitcoindRpcContext) -> RpcResult {
+    let (state, pool_sats) = l2_state(ctx).await?;
+    let active_at = crate::config::L2_ACTIVATION_HEIGHT;
+    let mut info = json!({
+        "activation_height": if active_at == u64::MAX { Value::Null } else { json!(active_at) },
+        "started": state.meta.is_some(),
+        "force_bond_sats": crate::l2::rules::FORCE_BOND,
+        "force_window": crate::l2::state::FORCE_WINDOW,
+        "root_window": crate::l2::state::ROOT_WINDOW,
+        "deposit_expiry": crate::l2::rules::DEPOSIT_EXPIRY,
+    });
+    if let (Some(meta), Some(map)) = (state.meta, info.as_object_mut()) {
+        let outpoint = |op: &crate::transaction::OutPoint| {
+            json!({ "txid": hex_encode(&op.tx_hash), "vout": op.vout })
+        };
+        map.insert("root".into(), json!(hex_encode(&meta.root)));
+        map.insert("batch_no".into(), json!(meta.batch_no));
+        map.insert("next_index".into(), json!(meta.next_index));
+        map.insert("pool".into(), outpoint(&meta.pool));
+        map.insert("pool_sats".into(), json!(pool_sats));
+        map.insert("frozen_at".into(), json!(meta.frozen_at));
+        let force: Vec<Value> = meta
+            .force
+            .iter()
+            .map(|(index, f)| {
+                json!({
+                    "account": index,
+                    "counter": f.counter,
+                    "owner_pkh": hex_encode(&f.owner_pkh),
+                    "deadline": f.deadline,
+                    "ticket": outpoint(&f.ticket),
+                })
+            })
+            .collect();
+        map.insert("force".into(), json!(force));
+        let window: Vec<Value> = meta
+            .window
+            .iter()
+            .map(|(root, last)| json!({ "root": hex_encode(root), "last_block": last }))
+            .collect();
+        map.insert("recent_roots".into(), json!(window));
+    }
+    Ok(info)
+}
+
+async fn l2_state(
+    ctx: &BitcoindRpcContext,
+) -> Result<(crate::l2::state::L2State, u64), RpcErr> {
+    let (resp, answer) = tokio::sync::oneshot::channel();
+    ctx.state
+        .utxo_tx
+        .send(UtxoCommand::GetL2 { resp })
+        .await
+        .map_err(|_| RpcErr::new(RPC_INTERNAL_ERROR, "UTXO actor channel closed"))?;
+    answer.await.map_err(|_| RpcErr::new(RPC_INTERNAL_ERROR, "UTXO actor response dropped"))
+}
+
 pub(super) async fn broadcast_verified_tx(
     ctx: &BitcoindRpcContext,
     tx: Transaction,
@@ -657,6 +788,9 @@ pub(super) async fn broadcast_verified_tx(
             RPC_CLIENT_IN_INITIAL_DOWNLOAD,
             "Node is synchronizing blocks; transaction broadcast temporarily disabled",
         ));
+    }
+    if crate::l2::is_l2(&tx) {
+        return broadcast_l2(ctx, tx).await;
     }
     if !tx.is_well_formed() {
         return Err(RpcErr::new(
@@ -1007,7 +1141,13 @@ async fn dispatch_method(
                     (b.header.timestamp, b.header.target, 0u128)
                 }
             };
-            let ibd = is_node_in_ibd(&ctx.state);
+            // Headers and blocks arrive together, so a node far behind the network
+            // still has a block for every header it knows. The age of the tip
+            // tells. Reported only: payouts and mining do not stop on it.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let ibd = is_node_in_ibd(&ctx.state) || tip_time.saturating_add(MAX_TIP_AGE_SECS) < now;
             let progress = if header_height == 0 {
                 1.0
             } else {
@@ -1267,7 +1407,7 @@ async fn dispatch_method(
                 if let Some(entry) = mp.tx_pool.get(&txid) {
                     if let Some(out) = entry.tx.outputs.get(vout as usize) {
                         let addr = QuantumWallet::encode_qbtc_address(&out.public_key_hash);
-                        return Ok(json!({
+                        let mut found = json!({
                             "bestblock": hex_encode(&best_hash),
                             "confirmations": 0,
                             "value": sats_to_btc_value(out.value),
@@ -1279,7 +1419,11 @@ async fn dispatch_method(
                                 "addresses": [addr],
                             },
                             "coinbase": false,
-                        }));
+                        });
+                        if let Some(recovery) = &out.recovery {
+                            found["recovery"] = recovery_to_json(recovery, None);
+                        }
+                        return Ok(found);
                     }
                 }
             }
@@ -1301,7 +1445,7 @@ async fn dispatch_method(
             };
             let confs = current_height.saturating_sub(rec.height).max(1);
             let addr = QuantumWallet::encode_qbtc_address(&rec.output.public_key_hash);
-            Ok(json!({
+            let mut found = json!({
                 "bestblock": hex_encode(&best_hash),
                 "confirmations": confs,
                 "value": sats_to_btc_value(rec.output.value),
@@ -1313,7 +1457,11 @@ async fn dispatch_method(
                     "addresses": [addr],
                 },
                 "coinbase": rec.is_coinbase,
-            }))
+            });
+            if let Some(recovery) = &rec.output.recovery {
+                found["recovery"] = recovery_to_json(recovery, Some(rec.height));
+            }
+            Ok(found)
         }
 
         "getrawtransaction" => {
@@ -1466,6 +1614,27 @@ async fn dispatch_method(
             let tx = decode_raw_tx_bytes(&raw)?;
             let txid = broadcast_verified_tx(ctx, tx, false).await?;
             Ok(json!(hex_encode(&txid)))
+        }
+
+        "getl2info" => l2_info(ctx).await,
+
+        // Which accounts were already paid after a freeze.
+        "getl2claimed" => {
+            let accounts = params
+                .get(0, "accounts")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() <= 10_000)
+                .ok_or_else(|| RpcErr::new(RPC_INVALID_PARAMS, "Expected an array of up to 10,000 accounts"))?;
+            let (state, _) = l2_state(ctx).await?;
+            let claimed = accounts
+                .iter()
+                .map(|v| {
+                    let index = v.as_u64().filter(|i| *i < crate::l2::MAX_ACCOUNTS.into());
+                    let index = index.ok_or_else(|| RpcErr::new(RPC_INVALID_PARAMETER, "Not an account index"))?;
+                    Ok(json!(state.is_claimed(index as u32)))
+                })
+                .collect::<Result<Vec<Value>, RpcErr>>()?;
+            Ok(json!(claimed))
         }
 
         "validateaddress" => {

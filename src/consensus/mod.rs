@@ -131,6 +131,38 @@ impl ConsensusEngine {
         Ok(())
     }
 
+    /// Everything that can be checked about a block from its parent alone,
+    /// before the UTXO set comes into it. `past_timestamps` are those of up to
+    /// eleven ancestors.
+    pub fn verify_before_connect(
+        block: &Block,
+        height: u64,
+        required: u64,
+        past_timestamps: &[u64],
+    ) -> Result<(), &'static str> {
+        verify_checkpoint(height, &block.calculate_hash())?;
+        if height >= crate::config::CONSENSUS_HARDFORK_V2_HEIGHT {
+            Self::verify_block_target_and_pow(block, required)?;
+        } else if !Self::verify_proof_of_work(block, block.header.target) {
+            return Err("Consensus Violation: insufficient proof-of-work (legacy).");
+        }
+        if block.get_physical_size() > crate::config::MAX_BLOCK_SIZE_BYTES
+            || block.get_block_weight() > crate::config::MAX_BLOCK_WEIGHT as u64
+            || block.get_block_sigops() > crate::config::MAX_BLOCK_SIGOPS as usize
+        {
+            return Err("Consensus Violation: block exceeds size, weight or sigops limits.");
+        }
+        if !Self::verify_merkle_root(block) {
+            return Err("Consensus Violation: merkle root mismatch.");
+        }
+        if height >= crate::config::WITNESS_COMMITMENT_ACTIVATION_HEIGHT
+            && !Self::verify_witness_commitment(block)
+        {
+            return Err("Consensus Violation: witness commitment mismatch.");
+        }
+        Self::verify_timestamp(block, past_timestamps)
+    }
+
     /// Verifies the Proof-of-Work hash against the current target.
     pub fn verify_proof_of_work(block: &Block, target: u64) -> bool {
         let hash = block.calculate_hash();
@@ -269,6 +301,34 @@ mod validation_tests {
         dup.transactions = vec![a, b, c.clone(), c];
         assert_eq!(crate::crypto::merkle::build_merkle_root(dup.transactions.iter().map(|t| t.calculate_id()).collect()), good.header.merkle_root);
         assert!(!ConsensusEngine::verify_merkle_root(&dup));
+    }
+
+    #[test]
+    fn a_connecting_block_is_checked_in_full() {
+        const HEIGHT: u64 = 40_000;
+        let check = |b: &Block, required| ConsensusEngine::verify_before_connect(b, HEIGHT, required, &[5, 6, 7]);
+        // Any hash meets this target, so the target is all there is to compare.
+        let mined = |mut b: Block| {
+            while !ConsensusEngine::verify_proof_of_work(&b, b.header.target) {
+                b.header.nonce += 1;
+            }
+            b
+        };
+        // Easy enough to mine here would be above the ceiling, which has to be
+        // refused before anything else is looked at.
+        let easy = mined(Block::new([0u8; 32], vec![tx(1)], u64::MAX, 0));
+        assert!(check(&easy, u64::MAX).unwrap_err().contains("above network maximum"));
+        let good = mined(Block::new([0u8; 32], vec![tx(1), tx(2)], MAX_TARGET, 0));
+        assert_eq!(check(&good, MAX_TARGET), Ok(()));
+        assert!(check(&good, MAX_TARGET - 1).unwrap_err().contains("required target"));
+        let mut bad = good.clone();
+        bad.transactions.pop();
+        assert!(check(&bad, MAX_TARGET).unwrap_err().contains("merkle"));
+        let mut bad = good.clone();
+        bad.transactions[1].witnesses[0].signature = vec![9; 8];
+        assert!(check(&bad, MAX_TARGET).unwrap_err().contains("witness commitment"));
+        let late = [good.header.timestamp; 3];
+        assert!(ConsensusEngine::verify_before_connect(&good, HEIGHT, MAX_TARGET, &late).unwrap_err().contains("MTP"));
     }
 
     #[test]
