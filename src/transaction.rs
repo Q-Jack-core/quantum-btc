@@ -82,6 +82,17 @@ pub struct TxOut {
     pub recovery: Option<RecoveryInfo>,
 }
 
+impl TxOut {
+    /// Whether somebody other than the owner can take this output later.
+    ///
+    /// The sender of an output chooses its recovery key, and nothing asks the
+    /// receiver. Unless that key is one of the receiver's own, the coins are only
+    /// theirs for good once they have moved them.
+    pub fn is_recoverable_by_other(&self, is_ours: impl Fn(&[u8; 32]) -> bool) -> bool {
+        self.recovery.as_ref().is_some_and(|r| !is_ours(&r.recovery_hash))
+    }
+}
+
 /// The primary data structure for value transfer across the network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {

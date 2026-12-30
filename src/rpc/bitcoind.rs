@@ -21,7 +21,7 @@ use crate::block::{BlockHeader, BlockIndex};
 use crate::mempool::blind_box::MempoolError;
 use crate::network::NetworkPayload;
 use crate::storage::QuantumStorage;
-use crate::transaction::{OutPoint, Transaction, TxIn, TxOut};
+use crate::transaction::{OutPoint, RecoveryInfo, Transaction, TxIn, TxOut};
 use crate::utxo::{DUST_LIMIT, MAX_MONEY, UtxoCommand};
 use crate::wallet::QuantumWallet;
 
@@ -71,6 +71,24 @@ pub(super) struct UnlockedSession {
     pub(super) expires_at: Instant,
 }
 
+pub(super) fn recoveries_of(tx: &Transaction) -> Box<[(u32, RecoveryInfo)]> {
+    tx.outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(vout, out)| Some((vout as u32, out.recovery.clone()?)))
+        .collect()
+}
+
+/// `height` is where the output was confirmed, if it was.
+pub(super) fn recovery_to_json(recovery: &RecoveryInfo, height: Option<u64>) -> Value {
+    json!({
+        "key_hash": hex_encode(&recovery.recovery_hash),
+        "address": QuantumWallet::encode_qbtc_address(&recovery.recovery_hash),
+        "delay": recovery.recovery_delay,
+        "spendable_from_height": height.map(|h| crate::utxo::recoverable_from(h, recovery)),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct IndexedTx {
     pub(super) txid: [u8; 32],
@@ -81,6 +99,8 @@ pub(super) struct IndexedTx {
     pub(super) is_coinbase: bool,
     pub(super) inputs: Box<[OutPoint]>,
     pub(super) outputs: Box<[(u64, [u8; 32])]>,
+    /// The few outputs that name a recovery key, by position.
+    pub(super) recoveries: Box<[(u32, RecoveryInfo)]>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +218,7 @@ impl ChainTxIndex {
                         is_coinbase,
                         inputs,
                         outputs,
+                        recoveries: recoveries_of(tx),
                     },
                 );
                 block_txids.push(txid);
@@ -516,7 +537,7 @@ pub(super) fn tx_to_json(
         .map(|(n, out)| {
             let addr = QuantumWallet::encode_qbtc_address(&out.public_key_hash);
             let spk_hex = script_pubkey_hex(&out.public_key_hash);
-            json!({
+            let mut decoded = json!({
                 "value": sats_to_btc_value(out.value),
                 "value_sats": out.value,
                 "n": n,
@@ -528,7 +549,11 @@ pub(super) fn tx_to_json(
                     "address": addr,
                     "addresses": [addr],
                 }
-            })
+            });
+            if let Some(recovery) = &out.recovery {
+                decoded["recovery"] = recovery_to_json(recovery, None);
+            }
+            decoded
         })
         .collect();
 
@@ -1276,7 +1301,7 @@ async fn dispatch_method(
                 if let Some(entry) = mp.tx_pool.get(&txid) {
                     if let Some(out) = entry.tx.outputs.get(vout as usize) {
                         let addr = QuantumWallet::encode_qbtc_address(&out.public_key_hash);
-                        return Ok(json!({
+                        let mut found = json!({
                             "bestblock": hex_encode(&best_hash),
                             "confirmations": 0,
                             "value": sats_to_btc_value(out.value),
@@ -1288,7 +1313,11 @@ async fn dispatch_method(
                                 "addresses": [addr],
                             },
                             "coinbase": false,
-                        }));
+                        });
+                        if let Some(recovery) = &out.recovery {
+                            found["recovery"] = recovery_to_json(recovery, None);
+                        }
+                        return Ok(found);
                     }
                 }
             }
@@ -1310,7 +1339,7 @@ async fn dispatch_method(
             };
             let confs = current_height.saturating_sub(rec.height).max(1);
             let addr = QuantumWallet::encode_qbtc_address(&rec.output.public_key_hash);
-            Ok(json!({
+            let mut found = json!({
                 "bestblock": hex_encode(&best_hash),
                 "confirmations": confs,
                 "value": sats_to_btc_value(rec.output.value),
@@ -1322,7 +1351,11 @@ async fn dispatch_method(
                     "addresses": [addr],
                 },
                 "coinbase": rec.is_coinbase,
-            }))
+            });
+            if let Some(recovery) = &rec.output.recovery {
+                found["recovery"] = recovery_to_json(recovery, Some(rec.height));
+            }
+            Ok(found)
         }
 
         "getrawtransaction" => {

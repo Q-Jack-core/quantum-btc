@@ -1753,8 +1753,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             resp: resp_tx,
                         });
                         // Receive decoupled parameters ensuring strict mempool isolation.
-                        let (mature, pending, locked) =
-                            resp_rx.blocking_recv().unwrap_or((0, 0, 0));
+                        let (balance, pending) = resp_rx.blocking_recv().unwrap_or_default();
+                        let (mature, locked) = (balance.mature, balance.locked);
 
                         println!(
                             "[INFO] Vault: Balance for Alias '{}' ({}):",
@@ -1779,6 +1779,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "  Locked (Coinbase)    : {:.8} QBTC",
                             locked as f64 / 100_000_000.0
                         );
+                        if balance.recoverable > 0 {
+                            println!(
+                                "  Recoverable          : {:.8} QBTC (the sender can take this back; claim it with qbtc_claimrecoverable)",
+                                balance.recoverable as f64 / 100_000_000.0
+                            );
+                        }
                     } else {
                         println!("[ERROR] Wallet: No keystore found for '{}'.", wallet_name);
                     }
