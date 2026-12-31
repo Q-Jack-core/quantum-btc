@@ -371,11 +371,16 @@ impl QuantumStorage {
     }
 
     /// Whether a block is known to be invalid, or builds on one that is. In the
-    /// second case it is remembered as well, so that its own children are found.
+    /// second case it is remembered as well, so that its own children are found,
+    /// as long as there is room: nothing has been checked about such a block, and
+    /// a peer can name as many as it likes.
     pub fn is_invalid(&self, block_hash: &[u8; 32], previous_hash: &[u8; 32]) -> bool {
         let mut vault = self.vault.write().unwrap();
         if vault.invalid_blocks.contains(previous_hash) {
-            vault.invalid_blocks.insert(*block_hash);
+            if vault.invalid_blocks.len() < crate::config::MAX_INVALID_BLOCKS {
+                vault.invalid_blocks.insert(*block_hash);
+            }
+            return true;
         }
         vault.invalid_blocks.contains(block_hash)
     }
@@ -1098,6 +1103,32 @@ mod hardening_tests {
         assert!(storage.is_invalid(&real.calculate_hash(), &[1; 32]));
         // What builds on it goes with it.
         assert!(storage.is_invalid(&[2; 32], &real.calculate_hash()));
+    }
+
+    #[test]
+    fn naming_children_of_an_invalid_block_does_not_fill_the_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = QuantumStorage::new(dir.path());
+        let bad = Block::new([1; 32], Block::genesis().transactions, 1, 0);
+        storage.mark_invalid(&bad);
+        let bad_hash = bad.calculate_hash();
+
+        let name = |n: u32| {
+            let mut hash = [7u8; 32];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            hash
+        };
+        let many = crate::config::MAX_INVALID_BLOCKS as u32 * 3;
+        for n in 0..many {
+            assert!(storage.is_invalid(&name(n), &bad_hash), "a child of an invalid block is invalid, remembered or not");
+        }
+        assert!(storage.vault.read().unwrap().invalid_blocks.len() <= crate::config::MAX_INVALID_BLOCKS);
+        // The early ones were remembered, and so their own children are found.
+        assert!(storage.is_invalid(&[8; 32], &name(0)));
+        // A block that broke a rule itself is remembered even when the room is used up.
+        let worse = Block::new([2; 32], Block::genesis().transactions, 2, 0);
+        storage.mark_invalid(&worse);
+        assert!(storage.is_invalid(&worse.calculate_hash(), &[2; 32]));
     }
 
     /// Connects, disconnects and restarts at random, with coins that are made and

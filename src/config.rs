@@ -32,6 +32,10 @@ pub const WITNESS_COMMITMENT_ACTIVATION_HEIGHT: u64 = 25_000;
 // can be checked against the chain, so what is kept has to be limited.
 pub const MAX_ORPHAN_BYTES: usize = 64 * 1024 * 1024;
 
+// Block hashes remembered as invalid. One that only builds on an invalid block
+// costs its sender nothing, so past this number no more of those are kept.
+pub const MAX_INVALID_BLOCKS: usize = 10_000;
+
 // Maximum allowable Signature Operations per block.
 pub const MAX_BLOCK_SIGOPS: u32 = 80_000;
 
