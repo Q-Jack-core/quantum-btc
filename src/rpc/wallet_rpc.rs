@@ -3125,4 +3125,39 @@ mod bitcoind_compat_tests {
         let paid = rpc_call(&ctx, wallet, "sendtoaddress", json!([to, "15.0"])).await;
         assert!(paid["error"].is_null(), "{paid}");
     }
+
+    #[tokio::test]
+    async fn an_output_number_that_does_not_fit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap().to_string();
+        let storage = Arc::new(QuantumStorage::new(format!("{}/vault", datadir)));
+        let genesis = Block::genesis();
+        let (utxo_tx, utxo_rx) = tokio::sync::mpsc::channel(128);
+        UtxoActor::new(UtxoState::new(), utxo_rx).run();
+        let (p2p_tx, _p2p_rx) = tokio::sync::mpsc::channel(32);
+        let ctx = BitcoindRpcContext::new(super::super::RpcState {
+            port: 8000,
+            datadir,
+            mempool: Arc::new(Mutex::new(QuantumMempool::new())),
+            latest_block: Arc::new(Mutex::new(genesis.clone())),
+            utxo_tx,
+            p2p_tx,
+            storage,
+            explorer_enabled: false,
+        });
+        commit_test_block(&ctx, genesis.transactions.clone()).await;
+
+        let txid = "11".repeat(32);
+        let dest = QuantumWallet::encode_qbtc_address(&[0xCC; 32]);
+        // Cut down to 32 bits, 2^32 would be read as output 0.
+        let too_big = 1u64 << 32;
+        let made = rpc_call(&ctx, None, "createrawtransaction", json!([[{ "txid": txid, "vout": too_big }], { dest.clone(): "1" }])).await;
+        assert_eq!(made["error"]["code"], RPC_INVALID_PARAMETER, "{made}");
+        let asked = rpc_call(&ctx, None, "gettxout", json!([txid, too_big])).await;
+        assert_eq!(asked["error"]["code"], RPC_INVALID_PARAMETER, "{asked}");
+
+        // The largest number that fits is still taken.
+        let made = rpc_call(&ctx, None, "createrawtransaction", json!([[{ "txid": txid, "vout": u32::MAX }], { dest: "1" }])).await;
+        assert!(made["error"].is_null(), "{made}");
+    }
 }

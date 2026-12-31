@@ -1286,7 +1286,8 @@ async fn dispatch_method(
 
         "gettxout" => {
             let txid = parse_hash32(params.req_str(0, "txid")?, "txid")?;
-            let vout = params.opt_u64(1, "n", 0)? as u32;
+            let vout = u32::try_from(params.opt_u64(1, "n", 0)?)
+                .map_err(|_| RpcErr::new(RPC_INVALID_PARAMETER, "vout out of range"))?;
             let include_mempool = params.opt_bool(2, "include_mempool", true)?;
 
             let chain = ctx.state.storage.get_chain_list();
@@ -1436,8 +1437,9 @@ async fn dispatch_method(
                 let vout = item
                     .get("vout")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| RpcErr::new(RPC_INVALID_PARAMETER, "Missing input vout"))?
-                    as u32;
+                    .ok_or_else(|| RpcErr::new(RPC_INVALID_PARAMETER, "Missing input vout"))?;
+                // Cut down to 32 bits it would name another output than the one asked for.
+                let vout = u32::try_from(vout).map_err(|_| RpcErr::new(RPC_INVALID_PARAMETER, "Input vout out of range"))?;
                 let prev_hash = parse_hash32(txid_str, "txid")?;
                 if !seen_outpoints.insert((prev_hash, vout)) {
                     return Err(RpcErr::new(RPC_INVALID_PARAMETER, "Duplicate input outpoint"));
