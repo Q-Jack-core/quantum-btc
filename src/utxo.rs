@@ -523,6 +523,42 @@ impl UtxoState {
         let computed: [u8; 32] = hasher.finalize().into();
         computed == output.public_key_hash
     }
+    /// Pool transactions that can no longer be mined: one of their inputs is
+    /// neither a coin nor an output of a pool transaction that can itself still be
+    /// mined. The order of the pool must not matter. A reorganisation puts the
+    /// transactions of the tip back first, so children come before their parents.
+    pub fn mempool_ghosts(&self, pool: &[([u8; 32], Vec<TxIn>, Vec<TxOut>)]) -> Vec<[u8; 32]> {
+        let outputs_of: HashMap<[u8; 32], usize> = pool.iter().map(|(id, _, outputs)| (*id, outputs.len())).collect();
+        let mut children: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+        let mut ghosts: HashSet<[u8; 32]> = HashSet::new();
+        let mut found = Vec::new();
+        for (id, inputs, _) in pool {
+            for input in inputs {
+                let op = OutPoint { tx_hash: input.previous_output_hash, vout: input.vout };
+                if self.unspent_outputs.contains_key(&op) {
+                    continue;
+                }
+                match outputs_of.get(&op.tx_hash) {
+                    Some(outputs) if (op.vout as usize) < *outputs => children.entry(op.tx_hash).or_default().push(*id),
+                    _ => {
+                        if ghosts.insert(*id) {
+                            found.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        // What is built on a ghost is a ghost. Each transaction is visited once.
+        while let Some(id) = found.pop() {
+            for child in children.remove(&id).unwrap_or_default() {
+                if ghosts.insert(child) {
+                    found.push(child);
+                }
+            }
+        }
+        pool.iter().map(|(id, _, _)| *id).filter(|id| ghosts.contains(id)).collect()
+    }
+
     /// Validates recovery hash reveal against the on-chain recovery data.
     fn verify_recovery_reveal(&self, tx: &Transaction, input_idx: usize, target_hash: &[u8; 32]) -> bool {
         // 1. Verify witness existence
@@ -881,32 +917,7 @@ impl UtxoActor {
                         let _ = resp.send(self.state.clone());
                     }
                     UtxoCommand::ReconcileMempool { snapshot, resp } => {
-                        // Memory sandbox for topological inference
-                        let mut virtual_utxo_cache: HashSet<OutPoint> = HashSet::new();
-                        let mut blacklist = Vec::new();
-
-                        for (tx_id, inputs, outputs) in snapshot {
-                            let mut is_ghost = false;
-                            
-                            for input in &inputs {
-                                let op = OutPoint { tx_hash: input.previous_output_hash, vout: input.vout };
-                                // Validate against physical state and ephemeral topological state
-                                if !self.state.unspent_outputs.contains_key(&op) && !virtual_utxo_cache.contains(&op) {
-                                    is_ghost = true;
-                                    break;
-                                }
-                            }
-
-                            if is_ghost {
-                                blacklist.push(tx_id);
-                            } else {
-                                // Transaction is contextually valid. Project outputs into sandbox for chained tx resolution.
-                                for (vout, _) in outputs.iter().enumerate() {
-                                    virtual_utxo_cache.insert(OutPoint { tx_hash: tx_id, vout: vout as u32 });
-                                }
-                            }
-                        }
-                        let _ = resp.send(blacklist);
+                        let _ = resp.send(self.state.mempool_ghosts(&snapshot));
                     }
                 }
             }
@@ -930,6 +941,58 @@ mod hardening_tests {
             is_coinbase: false,
         });
         s
+    }
+
+    type PoolTx = ([u8; 32], Vec<TxIn>, Vec<TxOut>);
+
+    fn pool_tx(from: [u8; 32], vout: u32, tag: u64) -> PoolTx {
+        let inputs = vec![TxIn { previous_output_hash: from, vout }];
+        let outputs = vec![TxOut { value: tag, public_key_hash: [1u8; 32], recovery: None }];
+        let id = Transaction { inputs: inputs.clone(), outputs: outputs.clone(), witnesses: vec![] }.calculate_id();
+        (id, inputs, outputs)
+    }
+
+    #[test]
+    fn a_child_listed_before_its_parent_is_no_ghost() {
+        let coin = OutPoint { tx_hash: [5u8; 32], vout: 0 };
+        let parent = pool_tx(coin.tx_hash, 0, 1);
+        let child = pool_tx(parent.0, 0, 2);
+        let grandchild = pool_tx(child.0, 0, 3);
+
+        // As a reorganisation leaves them: the youngest first.
+        let state = state_with_utxo(coin.clone());
+        assert!(state.mempool_ghosts(&[grandchild.clone(), child.clone(), parent.clone()]).is_empty());
+
+        // An output the parent does not have is no input.
+        let beyond = pool_tx(parent.0, 1, 4);
+        assert_eq!(state.mempool_ghosts(&[beyond.clone(), parent.clone()]), [beyond.0]);
+
+        // Without its coin the parent is a ghost, and so is all that is built on
+        // it, in whatever order they stand. What has its own coin stays.
+        let other = OutPoint { tx_hash: [6u8; 32], vout: 0 };
+        let state = state_with_utxo(other.clone());
+        let bystander = pool_tx(other.tx_hash, 0, 5);
+        let family = HashSet::from([parent.0, child.0, grandchild.0]);
+        for order in [[3, 0, 2, 1], [1, 2, 0, 3], [2, 1, 3, 0], [0, 3, 1, 2]] {
+            let all = [bystander.clone(), parent.clone(), child.clone(), grandchild.clone()];
+            let pool: Vec<PoolTx> = order.iter().map(|i| all[*i].clone()).collect();
+            let ghosts: HashSet<[u8; 32]> = state.mempool_ghosts(&pool).into_iter().collect();
+            assert_eq!(ghosts, family);
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_ghosts_takes_one_pass() {
+        // Youngest first, the one without a coin last: the worst order.
+        let mut pool: Vec<PoolTx> = Vec::new();
+        let mut from = [9u8; 32];
+        for n in 0..20_000 {
+            let next = pool_tx(from, 0, n);
+            from = next.0;
+            pool.push(next);
+        }
+        pool.reverse();
+        assert_eq!(UtxoState::new().mempool_ghosts(&pool).len(), 20_000);
     }
 
     #[test]

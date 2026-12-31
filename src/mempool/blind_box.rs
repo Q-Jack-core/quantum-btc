@@ -264,7 +264,19 @@ impl QuantumMempool {
                 
                 for input in &entry.tx.inputs {
                     self.spent_outpoints.remove(&(input.previous_output_hash, input.vout));
+                    self.unlink_child(&input.previous_output_hash, &current_hash);
                 }
+            }
+        }
+    }
+
+    /// Takes a transaction that leaves the pool off the list of a parent. Left
+    /// there it would be counted twice, should it ever come back.
+    fn unlink_child(&mut self, parent: &[u8; 32], child: &[u8; 32]) {
+        if let Some(children) = self.child_index.get_mut(parent) {
+            children.retain(|hash| hash != child);
+            if children.is_empty() {
+                self.child_index.remove(parent);
             }
         }
     }
@@ -342,7 +354,8 @@ impl QuantumMempool {
                 // Unlock dependent children in the DAG.
                 if let Some(children) = self.child_index.get(&current_hash) {
                     for child_hash in children {
-                        if let Some(count) = in_degree.get_mut(child_hash) {
+                        // Ready only once, and only when every parent is placed.
+                        if let Some(count) = in_degree.get_mut(child_hash).filter(|count| **count > 0) {
                             *count -= 1;
                             if *count == 0 { ready_queue.push(*child_hash); }
                         }
@@ -393,16 +406,16 @@ impl QuantumMempool {
         let remove_set: HashSet<_> = hashes_to_remove.into_iter().collect();
 
         for hash in &remove_set {
-            if let Some(removed_entry) = self.tx_pool.get(hash) {
-                self.current_weight = self.current_weight.saturating_sub(removed_entry.tx.get_weight());
-                self.fee_index.remove(&FeeRateKey {
-                    rate: Self::calculate_rate(removed_entry.fee, removed_entry.weight),
-                    tx_hash: *hash 
-                });
-                self.child_index.remove(hash);
-                for input in &removed_entry.tx.inputs {
-                    self.spent_outpoints.remove(&(input.previous_output_hash, input.vout));
-                }
+            let Some(removed_entry) = self.tx_pool.get(hash) else { continue };
+            let key = FeeRateKey { rate: Self::calculate_rate(removed_entry.fee, removed_entry.weight), tx_hash: *hash };
+            let weight = removed_entry.tx.get_weight();
+            let inputs = removed_entry.tx.inputs.clone();
+            self.current_weight = self.current_weight.saturating_sub(weight);
+            self.fee_index.remove(&key);
+            self.child_index.remove(hash);
+            for input in &inputs {
+                self.spent_outpoints.remove(&(input.previous_output_hash, input.vout));
+                self.unlink_child(&input.previous_output_hash, hash);
             }
         }
         
@@ -514,6 +527,64 @@ mod validation_tests {
         assert_eq!(mined, [p.calculate_id(), c.calculate_id()]);
         mp.remove_with_descendants(&HashSet::from([p.calculate_id()]));
         assert!(mp.tx_pool.is_empty() && mp.spent_outpoints.is_empty());
+    }
+
+    #[test]
+    fn a_child_that_left_is_off_the_list_of_its_parent() {
+        let mut mp = QuantumMempool::new();
+        let a = tx(1, [1u8; 32]);
+        let (b, d) = (tx(2, a.calculate_id()), tx(3, a.calculate_id()));
+        let (a_id, d_id) = (a.calculate_id(), d.calculate_id());
+        mp.add_transaction(a.clone(), a.get_weight() * 10).unwrap();
+        mp.add_transaction(b.clone(), b.get_weight() * 10).unwrap();
+        mp.remove_with_descendants(&HashSet::from([b.calculate_id()]));
+        assert!(!mp.child_index.contains_key(&a_id));
+        // The same child leaves and comes back: it is on the list once.
+        for _ in 0..3 {
+            mp.add_transaction(d.clone(), d.get_weight() * 10).unwrap();
+            assert_eq!(mp.child_index[&a_id], [d_id]);
+            let mined: Vec<_> = mp.get_txs_for_mining().iter().map(|t| t.calculate_id()).collect();
+            assert_eq!(mined, [a_id, d_id]);
+            mp.remove_with_descendants(&HashSet::from([d_id]));
+        }
+        assert!(mp.child_index.is_empty());
+    }
+
+    #[test]
+    fn a_child_of_two_parents_is_never_placed_before_one_of_them() {
+        let mut mp = QuantumMempool::new();
+        let (p1, p2) = (tx(1, [1u8; 32]), tx(2, [2u8; 32]));
+        let (id1, id2) = (p1.calculate_id(), p2.calculate_id());
+        let mut c = tx(3, id1);
+        c.inputs.push(TxIn { previous_output_hash: id2, vout: 0 });
+        c.witnesses.push(c.witnesses[0].clone());
+        let c_id = c.calculate_id();
+        // The child pays most and the second parent least. Counted as ready one
+        // parent too early, the child would go in before that parent.
+        mp.add_transaction(p1.clone(), p1.get_weight() * 30).unwrap();
+        mp.add_transaction(p2.clone(), p2.get_weight() * 10).unwrap();
+        for _ in 0..3 {
+            mp.add_transaction(c.clone(), c.get_weight() * 50).unwrap();
+            let mined: Vec<_> = mp.get_txs_for_mining().iter().map(|t| t.calculate_id()).collect();
+            assert_eq!(mined, [id1, id2, c_id]);
+            mp.remove_with_descendants(&HashSet::from([c_id]));
+        }
+        assert!(mp.child_index.is_empty());
+    }
+
+    #[test]
+    fn a_mined_parent_leaves_no_list_behind() {
+        let mut mp = QuantumMempool::new();
+        let p = tx(1, [1u8; 32]);
+        let c = tx(2, p.calculate_id());
+        let g = tx(3, c.calculate_id());
+        for t in [&p, &c, &g] {
+            mp.add_transaction(t.clone(), t.get_weight() * 10).unwrap();
+        }
+        mp.atomic_sweep(&[p.clone(), c.clone()]);
+        assert_eq!(mp.tx_pool.keys().copied().collect::<Vec<_>>(), [g.calculate_id()]);
+        assert!(mp.child_index.is_empty());
+        assert_eq!(mp.get_txs_for_mining().len(), 1);
     }
 
     #[test]
