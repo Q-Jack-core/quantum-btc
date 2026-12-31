@@ -152,6 +152,8 @@ const MAX_PEERS: usize = 50;
 /// peer at once, so this leaves room for all of them.
 const MAX_BLOCK_READS: usize = 100;
 const MAX_REORG_DEPTH: u64 = 864000;
+/// Compact blocks waiting for the transactions we did not have.
+const MAX_PENDING_COMPACT: usize = 20;
 /// Headers taken from one answer to GetHeaders. A peer that follows the
 /// protocol sends 500 at most.
 const MAX_HEADERS_PER_ANSWER: usize = 2000;
@@ -2157,13 +2159,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Deterministic in-flight block state machine
     let mut block_tracker =
         BlockDownloadTracker::<libp2p::request_response::OutboundRequestId>::new();
+    // Made once, outside the loop. A timer made anew on every turn starts over
+    // with every event, and on a node with any traffic never runs out.
+    let mut watchdog = tokio::time::interval(tokio::time::Duration::from_secs(10));
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // V1.2 FIX: Inject independent periodic Watchdog for P2P connection lifecycle & Mempool cleanup.
-        let sleep = tokio::time::sleep(tokio::time::Duration::from_secs(10));
-        tokio::pin!(sleep);
-
         tokio::select! {
-            _ = &mut sleep => {
+            _ = watchdog.tick() => {
 
                 let peer_count = swarm.network_info().num_peers();
                 if peer_count == 0 {
@@ -2194,7 +2196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 
                 // Purge stale compact blocks to prevent persistent RAM exhaustion.
-                if pending_compact_blocks.len() > 50 {
+                if pending_compact_blocks.len() > MAX_PENDING_COMPACT {
                     pending_compact_blocks.clear();
                     tracing::warn!("[WARN] Watchdog: Compact block pool capacity exceeded. Executed memory purge.");
                 }
@@ -2215,8 +2217,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::warn!("[WARN] Watchdog: Mempool over 10,000 txs. Dropped the {} with the lowest fee rates.", dropped);
                 }
                 drop(mempool_guard);
-
-                sleep.as_mut().reset(tokio::time::Instant::now() + tokio::time::Duration::from_secs(10));
             },
 
             _ = tokio::signal::ctrl_c() => {
@@ -3090,6 +3090,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     block_tracker.on_block_saved(&actual_block_hash);
                                                     responder_str = responder;
                                                 } else {
+                                                    // Counted here as well: many can arrive between two
+                                                    // rounds of the watchdog.
+                                                    if pending_compact_blocks.len() >= MAX_PENDING_COMPACT {
+                                                        if let Some(old) = pending_compact_blocks.keys().next().copied() {
+                                                            pending_compact_blocks.remove(&old);
+                                                        }
+                                                    }
                                                     pending_compact_blocks.insert(actual_block_hash, (compact_block, partial_map));
                                                     let req = crate::network::SyncRequest::GetBlockTxn { block_hash: actual_block_hash, indexes: missing_indexes, requester: local_peer_id.to_string() };
                                                     if let Ok(peer_id) = responder.parse::<libp2p::PeerId>() {

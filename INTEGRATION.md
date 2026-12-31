@@ -113,7 +113,7 @@ Because the RPC server binds strictly to loopback (`127.0.0.1:12001`) for securi
 | `POST /api/submit_block` | `{ "block": { ... } }` | `{ success, message, tx_hash }` (`tx_hash` returns accepted block hash hex) |
 
 ### Passwords on `/api`
-Unless `QBTC_RPC_PASSWORD` or `QBTC_RPC_TOKEN` is set, `/api` asks for no credentials, and the wallet password is all that guards the coins. `wallet_gen` and `wallet_restore` therefore refuse a missing or empty password. Wallets made without one by earlier versions still open; give them one with `wallet_change_password` in the node's console, leaving the current password empty. Wallets that `createwallet` made without a passphrase can only be used through JSON-RPC. Never put `/api` behind a reverse proxy without setting credentials: the node then sees the proxy as a local caller.
+Unless `QBTC_RPC_PASSWORD` or `QBTC_RPC_TOKEN` is set, `/api` asks for no credentials, and the wallet password is all that guards the coins. `wallet_gen` and `wallet_restore` therefore refuse a missing or empty password. Wallets made without one by earlier versions still open for a caller on the same machine, but not for a request that shows it came through a proxy; give them one with `wallet_change_password` in the node's console, leaving the current password empty. Wallets that `createwallet` made without a passphrase can only be used through JSON-RPC. Never put `/api` behind a reverse proxy without setting credentials: the node then sees the proxy as a local caller.
 
 `execute_transfer` takes amounts with at most 8 decimals and refuses anything else.
 

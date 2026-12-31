@@ -4,7 +4,7 @@ mod wallet_rpc;
 
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -145,21 +145,31 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The name in a Host header, without the port.
+fn host_name(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    if host.starts_with('[') {
+        host.split(']').next().map(|h| format!("{}]", h)).unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or("").to_string()
+    }
+}
+
+fn is_loopback_name(name: &str) -> bool {
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
 // Without a token the RPC is only trusted for requests that really target the
 // local node. Checking Host stops pages that rebind their own domain to
 // 127.0.0.1 from reaching it through the browser. Reverse proxies can list
 // their public host names in QBTC_RPC_ALLOWED_HOSTS (or set QBTC_RPC_TOKEN).
 fn host_allowed(req: &Request) -> bool {
     let host = match req.headers().get(header::HOST).and_then(|h| h.to_str().ok()) {
-        Some(h) => h.to_ascii_lowercase(),
+        Some(h) => h,
         None => return false,
     };
-    let name = if host.starts_with('[') {
-        host.split(']').next().map(|h| format!("{}]", h)).unwrap_or_default()
-    } else {
-        host.split(':').next().unwrap_or("").to_string()
-    };
-    if matches!(name.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+    let name = host_name(host);
+    if is_loopback_name(&name) {
         return true;
     }
     std::env::var("QBTC_RPC_ALLOWED_HOSTS")
@@ -491,16 +501,27 @@ fn new_password(given: Option<String>) -> Result<String, &'static str> {
 
 /// The password to open a wallet with. The key of wallets that createwallet makes
 /// without a passphrase stands in the source, and those belong behind the cookie.
-fn open_password(given: Option<String>) -> Result<String, &'static str> {
+///
+/// A wallet that was made without a password opens without one only for a caller
+/// on this machine: through a reverse proxy that would be anybody.
+fn open_password(given: Option<String>, headers: &HeaderMap) -> Result<String, &'static str> {
     match given {
         Some(p) if p == crate::wallet::RPC_UNENCRYPTED_KEY => Err("Authentication failed: Invalid password."),
-        Some(p) if !p.trim().is_empty() => Ok(p),
+        Some(p) if !p.trim().is_empty() && p != crate::wallet::NO_PASSWORD_LOCK => Ok(p),
+        _ if came_through_proxy(headers) => Err("This wallet needs a password. Set one with wallet_change_password in the node's console."),
         _ => Ok(crate::wallet::NO_PASSWORD_LOCK.to_string()),
     }
 }
 
-async fn api_wallet_unlock(State(state): State<RpcState>, Json(req): Json<WalletActionReq>) -> Json<WalletActionRes> {
-    let pwd = match open_password(req.password) {
+/// Whether a request shows that it was passed on by a reverse proxy. A proxy that
+/// hides both the host name and the client cannot be told from a local caller.
+fn came_through_proxy(headers: &HeaderMap) -> bool {
+    ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "via"].iter().any(|h| headers.contains_key(*h))
+        || !headers.get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(|h| is_loopback_name(&host_name(h)))
+}
+
+async fn api_wallet_unlock(State(state): State<RpcState>, headers: HeaderMap, Json(req): Json<WalletActionReq>) -> Json<WalletActionRes> {
+    let pwd = match open_password(req.password, &headers) {
         Ok(p) => p,
         Err(e) => return Json(WalletActionRes { success: false, message: format!("Access Denied: {e}"), address: None, mnemonic: None }),
     };
@@ -676,9 +697,9 @@ async fn get_tactical_balance(State(state): State<RpcState>, Json(req): Json<Bal
 // Unified Transfer Protocol: Construct transaction, generate ML-DSA signatures,
 // and broadcast directly to the network.
 // =============================================================================
-async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<TransferRequest>) -> Json<ApiResponse> {
+async fn execute_transfer(State(state): State<RpcState>, headers: HeaderMap, Json(req): Json<TransferRequest>) -> Json<ApiResponse> {
     let target_wallet = req.wallet_name.unwrap_or_else(|| "default".to_string());
-    let pwd = match open_password(req.password) {
+    let pwd = match open_password(req.password, &headers) {
         Ok(p) => p,
         Err(e) => return Json(ApiResponse { success: false, message: format!("AUTHORIZATION FAILED: {e}"), tx_hash: None }),
     };
@@ -1241,6 +1262,42 @@ mod validation_tests {
         })).unwrap())
     }
 
+    fn headers(list: &[(&'static str, &'static str)]) -> HeaderMap {
+        list.iter().map(|(k, v)| (header::HeaderName::from_static(k), header::HeaderValue::from_static(v))).collect()
+    }
+
+    fn local() -> HeaderMap {
+        headers(&[("host", "127.0.0.1:12001")])
+    }
+
+    /// The operator of a public node can let its host name in. A wallet without a
+    /// password must not be open to everybody then.
+    #[tokio::test]
+    async fn a_wallet_without_a_password_stays_shut_behind_a_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let phrase = bip39::Mnemonic::from_entropy(&[0x44; 16]).unwrap().to_string();
+        let wallet = crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+        wallet.create_on_disk_secure(&state.datadir, "old", crate::wallet::NO_PASSWORD_LOCK).unwrap();
+        wallet.create_on_disk_secure(&state.datadir, "good", "a real one").unwrap();
+        for from in [
+            headers(&[]),
+            headers(&[("host", "node.example")]),
+            headers(&[("host", "127.0.0.1:12001"), ("x-forwarded-for", "192.0.2.1")]),
+            headers(&[("host", "localhost"), ("x-real-ip", "192.0.2.1")]),
+        ] {
+            for password in [None, Some(""), Some(crate::wallet::NO_PASSWORD_LOCK)] {
+                assert!(!api_wallet_unlock(State(state.clone()), from.clone(), action("old", password, None)).await.0.success, "{from:?} {password:?}");
+            }
+            let sent = execute_transfer(State(state.clone()), from.clone(), Json(serde_json::from_value(serde_json::json!({
+                "wallet_name": "old", "amount_qbtc": "1", "target_hex": wallet.qbtc_address,
+            })).unwrap())).await;
+            assert!(sent.0.message.starts_with("AUTHORIZATION FAILED"), "{}", sent.0.message);
+            assert!(api_wallet_unlock(State(state.clone()), from, action("good", Some("a real one"), None)).await.0.success);
+        }
+        assert!(api_wallet_unlock(State(state), local(), action("old", None, None)).await.0.success);
+    }
+
     /// Without credentials set, /api asks for none. A password that anyone can
     /// read in the source must not open or lock a wallet there.
     #[tokio::test]
@@ -1260,9 +1317,9 @@ mod validation_tests {
         // What createwallet makes without a passphrase, behind the cookie.
         let wallet = crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
         wallet.create_on_disk_secure(&state.datadir, "custody", crate::wallet::RPC_UNENCRYPTED_KEY).unwrap();
-        let opened = api_wallet_unlock(State(state.clone()), action("custody", Some(crate::wallet::RPC_UNENCRYPTED_KEY), None)).await;
+        let opened = api_wallet_unlock(State(state.clone()), local(), action("custody", Some(crate::wallet::RPC_UNENCRYPTED_KEY), None)).await;
         assert!(!opened.0.success, "wallet_unlock opened it");
-        let sent = execute_transfer(State(state.clone()), Json(serde_json::from_value(serde_json::json!({
+        let sent = execute_transfer(State(state.clone()), local(), Json(serde_json::from_value(serde_json::json!({
             "wallet_name": "custody", "password": crate::wallet::RPC_UNENCRYPTED_KEY,
             "amount_qbtc": "1", "target_hex": wallet.qbtc_address,
         })).unwrap())).await;
@@ -1270,10 +1327,10 @@ mod validation_tests {
 
         // A wallet made without a password before this still opens.
         wallet.create_on_disk_secure(&state.datadir, "old", "CLI_DEFAULT_LOCK").unwrap();
-        assert!(api_wallet_unlock(State(state.clone()), action("old", None, None)).await.0.success);
+        assert!(api_wallet_unlock(State(state.clone()), local(), action("old", None, None)).await.0.success);
         // And a real password works as it did.
         assert!(api_wallet_gen(State(state.clone()), action("good", Some("a real one"), None)).await.0.success);
-        assert!(api_wallet_unlock(State(state), action("good", Some("a real one"), None)).await.0.success);
+        assert!(api_wallet_unlock(State(state), local(), action("good", Some("a real one"), None)).await.0.success);
     }
 
     #[tokio::test]
@@ -1284,7 +1341,7 @@ mod validation_tests {
         let wallet = crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
         wallet.create_on_disk_secure(&state.datadir, "w", "pw").unwrap();
         for amount in ["", "abc", "1,5", "-1", "0", "0.000001", "1.000000019", "99999999999999", "1.2.3"] {
-            let sent = execute_transfer(State(state.clone()), Json(serde_json::from_value(serde_json::json!({
+            let sent = execute_transfer(State(state.clone()), local(), Json(serde_json::from_value(serde_json::json!({
                 "wallet_name": "w", "password": "pw", "amount_qbtc": amount, "target_hex": wallet.qbtc_address,
             })).unwrap())).await;
             assert!(sent.0.message.starts_with("INVALID AMOUNT"), "{amount:?}: {}", sent.0.message);

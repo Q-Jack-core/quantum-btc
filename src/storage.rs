@@ -946,38 +946,45 @@ impl QuantumStorage {
     // -------------------------------------------------------------------------
     
     /// Safely quarantines an out-of-order block. Returns true if successfully added.
+    ///
+    /// The number of blocks and their total size are both limited. Any peer can
+    /// send these, and all it takes is a hash that meets the target the block names.
     pub fn add_orphan_block(&self, block: Block) -> bool {
+        let size = block.get_physical_size();
+        if size > crate::config::MAX_BLOCK_SIZE_BYTES
+            || block.header.target > crate::consensus::MAX_TARGET
+            || !crate::consensus::ConsensusEngine::verify_proof_of_work(&block, block.header.target)
+        {
+            return false;
+        }
         let hash = block.calculate_hash();
         let prev_hash = block.header.previous_hash;
-        
+
         let mut vault = self.vault.write().unwrap();
-        
-        // Bounded capacity for orphan blocks (Max 50) to prevent OOM.
-        if vault.map_orphan_blocks.len() >= 50 {
+        if vault.map_orphan_blocks.contains_key(&hash) {
+            return false;
+        }
+
+        let mut held: usize = vault.map_orphan_blocks.values().map(|b| b.get_physical_size()).sum();
+        while vault.map_orphan_blocks.len() >= 50 || held + size > crate::config::MAX_ORPHAN_BYTES {
             // Random eviction to prevent memory exhaustion.
-            let random_key = *vault.map_orphan_blocks.keys().next().unwrap();
-            let evicted_block = vault.map_orphan_blocks.remove(&random_key).unwrap();
-            let evicted_prev = evicted_block.header.previous_hash;
-            
+            let Some(random_key) = vault.map_orphan_blocks.keys().next().copied() else { break };
+            let Some(evicted) = vault.map_orphan_blocks.remove(&random_key) else { break };
+            held -= evicted.get_physical_size();
+            let evicted_prev = evicted.header.previous_hash;
             if let Some(list) = vault.map_orphan_blocks_by_prev.get_mut(&evicted_prev) {
                 list.retain(|&h| h != random_key);
                 if list.is_empty() {
                     vault.map_orphan_blocks_by_prev.remove(&evicted_prev);
                 }
             }
-            println!("[WARN] Storage: Orphan pool capacity reached. Evicted random orphan.");
         }
-        
-        if !vault.map_orphan_blocks.contains_key(&hash) {
-            vault.map_orphan_blocks.insert(hash, block);
-            vault.map_orphan_blocks_by_prev.entry(prev_hash).or_insert_with(Vec::new).push(hash);
-            
-            let prev_hex: String = prev_hash.iter().take(4).map(|b| format!("{:02x}", b)).collect();
-            println!("[INFO] Storage: Block quarantined as orphan. Awaiting parent: {}", prev_hex);
-            true
-        } else {
-            false
-        }
+
+        vault.map_orphan_blocks.insert(hash, block);
+        vault.map_orphan_blocks_by_prev.entry(prev_hash).or_default().push(hash);
+        let prev_hex: String = prev_hash.iter().take(4).map(|b| format!("{:02x}", b)).collect();
+        println!("[INFO] Storage: Block quarantined as orphan. Awaiting parent: {}", prev_hex);
+        true
     }
 
     /// Retrieves and removes all orphans waiting for this specific parent hash.
@@ -1047,6 +1054,33 @@ mod hardening_tests {
         drop(storage);
         let storage = QuantumStorage::new(dir.path());
         assert_eq!(storage.get_chain_list(), chain[..3]);
+    }
+
+    /// Blocks without a parent come from anybody and are held in memory.
+    #[test]
+    fn blocks_without_a_parent_take_bounded_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = QuantumStorage::new(dir.path());
+        let orphan = |n: u8, bytes: usize| {
+            let mut b = Block::new([n; 32], Block::genesis().transactions, crate::consensus::MAX_TARGET, 0);
+            b.transactions[0].witnesses[0].signature = vec![n; bytes];
+            while !crate::consensus::ConsensusEngine::verify_proof_of_work(&b, b.header.target) {
+                b.header.nonce += 1;
+            }
+            b
+        };
+        let mut no_work = orphan(1, 8);
+        no_work.header.target = 1;
+        assert!(!storage.add_orphan_block(no_work));
+        assert!(!storage.add_orphan_block(orphan(2, crate::config::MAX_BLOCK_SIZE_BYTES + 1)));
+        for n in 10..22 {
+            assert!(storage.add_orphan_block(orphan(n, 7 * 1024 * 1024)));
+        }
+        let vault = storage.vault.read().unwrap();
+        let held: usize = vault.map_orphan_blocks.values().map(|b| b.get_physical_size()).sum();
+        assert!(held <= crate::config::MAX_ORPHAN_BYTES, "{held}");
+        assert!(vault.map_orphan_blocks.len() >= 8);
+        assert_eq!(vault.map_orphan_blocks.len(), vault.map_orphan_blocks_by_prev.len());
     }
 
     #[test]

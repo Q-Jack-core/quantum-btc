@@ -28,6 +28,10 @@ pub const MAX_WALLET_TX_BYTES: u64 = 2_500_000;
 // come in at 300 s.
 pub const WITNESS_COMMITMENT_ACTIVATION_HEIGHT: u64 = 25_000;
 
+// Memory for blocks whose parent is not here yet. Nothing about such a block
+// can be checked against the chain, so what is kept has to be limited.
+pub const MAX_ORPHAN_BYTES: usize = 64 * 1024 * 1024;
+
 // Maximum allowable Signature Operations per block.
 pub const MAX_BLOCK_SIGOPS: u32 = 80_000;
 
