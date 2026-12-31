@@ -2803,6 +2803,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             //  FIX: Ephemeral Header Cache (AR Glasses)
                                             let mut local_header_cache = std::collections::HashMap::new();
                                             let our_chain = storage.get_chain_list();
+                                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
                                             // We ask for 500 at a time. The rest of an answer that is far
                                             // longer is not looked at.
@@ -2818,6 +2819,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 hasher.update(&hb);
                                                 let hash: [u8; 32] = hasher.finalize().into();
 
+                                                // No block with such a time would be accepted. As a header it
+                                                // would also set the target of the headers after it: far enough
+                                                // ahead, and those need no more than the easiest target the
+                                                // curve allows, whatever the difficulty really is.
+                                                if header.timestamp > now + 7200 {
+                                                    continue;
+                                                }
                                                 if u64::from_be_bytes(hash[..8].try_into().unwrap()) <= header.target {
                                                     let prev_idx_opt = storage.get_block_index(&header.previous_hash)
                                                         .or_else(|| local_header_cache.get(&header.previous_hash).cloned());
