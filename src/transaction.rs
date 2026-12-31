@@ -187,3 +187,34 @@ impl Transaction {
     }
 }
 
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// Size, weight and the count of signature checks decide what fits in a
+    /// block, so every node has to arrive at the same numbers. These are worked
+    /// out by hand: an input is 36 bytes, an output without a recovery key 41, a
+    /// witness 16 and its two fields, and each of the three lists stands behind
+    /// 8 bytes of length.
+    #[test]
+    fn the_size_and_weight_of_a_transaction_are_fixed_numbers() {
+        let build = |inputs: u32, outputs: u64, signature: usize| Transaction {
+            inputs: (0..inputs).map(|n| TxIn { previous_output_hash: [1; 32], vout: n }).collect(),
+            outputs: (0..outputs).map(|n| TxOut { value: n, public_key_hash: [3; 32], recovery: None }).collect(),
+            witnesses: vec![TxWitness { signature: vec![4; signature], public_key: vec![5; 5] }],
+        };
+        let t = build(2, 3, 10);
+        assert_eq!(t.get_physical_size(), (8 + 2 * 36) + (8 + 3 * 41) + (8 + 16 + 10 + 5));
+        assert_eq!(t.get_physical_size(), 250);
+        // Three times the 41 a counted input and the 40 a counted output, and the size.
+        assert_eq!(t.get_weight(), (2 * 41 + 3 * 40) * 3 + 250);
+        assert_eq!(t.get_weight(), 856);
+        assert_eq!(t.get_sigops_count(), 2);
+
+        // One more of each.
+        assert_eq!(build(3, 3, 10).get_weight(), 856 + 41 * 3 + 36);
+        assert_eq!(build(2, 4, 10).get_weight(), 856 + 40 * 3 + 41);
+        assert_eq!(build(2, 3, 11).get_weight(), 856 + 1);
+        assert_eq!(build(3, 3, 10).get_sigops_count(), 3);
+    }
+}

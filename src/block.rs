@@ -224,6 +224,46 @@ mod hardening_tests {
     use super::*;
     use crate::transaction::{TxIn, TxOut};
 
+    /// The work a block stands for decides which chain is followed.
+    #[test]
+    fn the_work_of_a_block_follows_from_its_target() {
+        let proof = |target: u64| {
+            let mut header = Block::new([0u8; 32], vec![], 1, 0).header;
+            header.target = target;
+            header.get_block_proof()
+        };
+        assert_eq!(proof(0), 0);
+        assert_eq!(proof(1), u64::MAX as u128);
+        assert_eq!(proof(2), 9_223_372_036_854_775_807);
+        assert_eq!(proof(0xFFFF_FFFF), 4_294_967_297);
+        assert_eq!(proof(u64::MAX), 1);
+    }
+
+    /// What a block is measured by against the limits: 120 bytes and 480 units
+    /// of weight for the header, and the sums over its transactions.
+    #[test]
+    fn the_size_and_weight_of_a_block_are_fixed_numbers() {
+        use crate::transaction::TxWitness;
+        let build = |inputs: u32, outputs: u64, tag: u8| Transaction {
+            inputs: (0..inputs).map(|n| TxIn { previous_output_hash: [tag; 32], vout: n }).collect(),
+            outputs: (0..outputs).map(|n| TxOut { value: n, public_key_hash: [tag; 32], recovery: None }).collect(),
+            witnesses: vec![TxWitness { signature: vec![tag; 10], public_key: vec![tag; 5] }],
+        };
+        // 250 bytes and 856 units, and 132 bytes and 375 units.
+        let block = Block::new([0u8; 32], vec![build(2, 3, 1), build(1, 1, 2)], u64::MAX, 0);
+        assert_eq!(block.get_physical_size(), 120 + 250 + 132);
+        assert_eq!(block.get_block_weight(), 480 + 856 + 375);
+        assert_eq!(block.get_block_sigops(), 3);
+    }
+
+    #[test]
+    fn a_short_id_depends_on_the_transaction_and_on_the_nonce() {
+        let id = CompactBlock::calculate_short_id;
+        assert_eq!(id(&[1; 32], 7), id(&[1; 32], 7));
+        assert_ne!(id(&[1; 32], 7), id(&[2; 32], 7));
+        assert_ne!(id(&[1; 32], 7), id(&[1; 32], 8));
+    }
+
     #[test]
     fn template_with_duplicate_tx_does_not_panic() {
         let tx = Transaction {

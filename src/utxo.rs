@@ -995,6 +995,159 @@ mod hardening_tests {
         assert_eq!(UtxoState::new().mempool_ghosts(&pool).len(), 20_000);
     }
 
+    /// A transaction without inputs is never valid in the pool, and looking at
+    /// one must not stop the program, whatever its outputs are.
+    #[test]
+    fn a_transaction_without_inputs_or_outputs_is_judged_without_a_crash() {
+        let op = OutPoint { tx_hash: [5u8; 32], vout: 0 };
+        let state = state_with_utxo(op.clone());
+        let out = |value| TxOut { value, public_key_hash: [1u8; 32], recovery: None };
+        let none = Transaction { inputs: vec![], outputs: vec![], witnesses: vec![] };
+        assert!(state.validate_transaction(&none, 1_000, false).unwrap_err().contains("one witness per input"));
+        // The hook kept for Layer 2: no inputs and a first output of nothing.
+        let hook = Transaction { inputs: vec![], outputs: vec![out(0)], witnesses: vec![] };
+        assert!(state.validate_transaction(&hook, 1_000, false).unwrap_err().contains("Layer-2"));
+        let minted = Transaction { inputs: vec![], outputs: vec![out(5)], witnesses: vec![] };
+        assert!(state.validate_transaction(&minted, 1_000, false).unwrap_err().contains("one witness per input"));
+        // With an input the hook does not apply, whether the first output is
+        // nothing or there is none.
+        for outputs in [vec![out(0)], vec![]] {
+            let tx = Transaction {
+                inputs: vec![TxIn { previous_output_hash: op.tx_hash, vout: op.vout }],
+                outputs,
+                witnesses: vec![TxWitness { signature: vec![0u8; 16], public_key: vec![0u8; 16] }],
+            };
+            let err = state.validate_transaction(&tx, 1_000, false).unwrap_err();
+            assert!(err.contains("Invalid signature"), "got: {err}");
+        }
+    }
+
+    /// A coin with a recovery key can be taken by that key once its delay and
+    /// the challenge window have passed, and by nothing else: not a block
+    /// earlier, not with another key, not with a signature that does not verify.
+    #[test]
+    fn a_recovery_key_takes_its_coin_after_the_window_and_nothing_else_does() {
+        use crate::crypto::ml_dsa::{generate_deterministic_keypair, sign_message};
+        use sha2::{Digest, Sha256};
+        let (owner_pk, _) = generate_deterministic_keypair(&[1u8; 32]);
+        let (backup_pk, backup_sk) = generate_deterministic_keypair(&[2u8; 32]);
+        let (other_pk, other_sk) = generate_deterministic_keypair(&[3u8; 32]);
+        let hash = |pk: &[u8]| -> [u8; 32] { Sha256::digest(pk).into() };
+
+        let coin = OutPoint { tx_hash: [5u8; 32], vout: 0 };
+        let (made_at, delay) = (100u64, 50u64);
+        let opens = made_at + delay + RECOVERY_CHALLENGE_WINDOW;
+        let mut state = UtxoState::new();
+        state.unspent_outputs.insert(coin.clone(), UtxoRecord {
+            output: TxOut {
+                value: 10_000,
+                public_key_hash: hash(&owner_pk),
+                recovery: Some(crate::transaction::RecoveryInfo { recovery_hash: hash(&backup_pk), recovery_delay: delay }),
+            },
+            height: made_at,
+            is_coinbase: false,
+        });
+
+        // The whole coin moves on, so the fee is nothing.
+        let claim = |pk: &[u8], sk: &[u8]| {
+            let mut tx = Transaction {
+                inputs: vec![TxIn { previous_output_hash: coin.tx_hash, vout: 0 }],
+                outputs: vec![TxOut { value: 10_000, public_key_hash: [9u8; 32], recovery: None }],
+                witnesses: vec![],
+            };
+            let signature = sign_message(&tx.calculate_id(), sk);
+            tx.witnesses = vec![TxWitness { signature, public_key: pk.to_vec() }];
+            tx
+        };
+        let good = claim(&backup_pk, &backup_sk);
+        let stranger = claim(&other_pk, &other_sk);
+        let mut forged = good.clone();
+        forged.witnesses[0].signature[0] ^= 1;
+
+        // In the pool.
+        assert!(state.validate_transaction(&good, opens - 1, false).unwrap_err().contains("challenge window"));
+        assert_eq!(state.validate_transaction(&good, opens, false), Ok(0));
+        assert!(state.validate_transaction(&stranger, opens, false).unwrap_err().contains("recovery reveal"));
+        assert!(state.validate_transaction(&forged, opens, false).unwrap_err().contains("recovery reveal"));
+
+        // In a block.
+        let block_with = |tx: &Transaction, height: u64| {
+            let coinbase = Transaction {
+                inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout: height as u32 }],
+                outputs: vec![TxOut { value: 1, public_key_hash: [7u8; 32], recovery: None }],
+                witnesses: vec![TxWitness { signature: vec![], public_key: vec![] }],
+            };
+            Block::new([0u8; 32], vec![coinbase, tx.clone()], u64::MAX, 0)
+        };
+        let before = state.unspent_outputs.len();
+        assert!(state.process_block(&block_with(&good, opens - 1), opens - 1, false).is_err());
+        assert!(state.process_block(&block_with(&stranger, opens), opens, false).is_err());
+        assert!(state.process_block(&block_with(&forged, opens), opens, false).is_err());
+        assert!(state.unspent_outputs.contains_key(&coin) && state.unspent_outputs.len() == before);
+        assert!(state.process_block(&block_with(&good, opens), opens, false).is_ok());
+        assert!(!state.unspent_outputs.contains_key(&coin));
+    }
+
+    fn coinbase_at(height: u64, value: u64) -> Transaction {
+        Transaction {
+            inputs: vec![TxIn { previous_output_hash: [0u8; 32], vout: height as u32 }],
+            outputs: vec![TxOut { value, public_key_hash: [7u8; 32], recovery: None }],
+            witnesses: vec![TxWitness { signature: vec![], public_key: vec![] }],
+        }
+    }
+
+    /// The miner may take the reward and the fees of the block, to the unit.
+    #[test]
+    fn a_coinbase_may_take_the_reward_and_the_fees_and_not_a_unit_more() {
+        let height = 1_000u64;
+        let reward = crate::economics::CentralBank::get_block_reward(height);
+        let coin = OutPoint { tx_hash: [5u8; 32], vout: 0 };
+        let state = state_with_utxo(coin.clone());
+        // Spends the coin of 1000 and leaves 400 as the fee. Old blocks are
+        // taken without their signatures, which keeps keys out of this test.
+        let spend = Transaction {
+            inputs: vec![TxIn { previous_output_hash: coin.tx_hash, vout: 0 }],
+            outputs: vec![TxOut { value: 600, public_key_hash: [8u8; 32], recovery: None }],
+            witnesses: vec![],
+        };
+        let try_block = |txs: Vec<Transaction>| {
+            state.clone().process_block(&Block::new([0u8; 32], txs, u64::MAX, 0), height, true).map(|_| ())
+        };
+        assert_eq!(try_block(vec![coinbase_at(height, reward)]), Ok(()));
+        assert!(try_block(vec![coinbase_at(height, reward + 1)]).unwrap_err().contains("exceeds block reward"));
+        assert_eq!(try_block(vec![coinbase_at(height, reward + 400), spend.clone()]), Ok(()));
+        assert!(try_block(vec![coinbase_at(height, reward + 401), spend]).unwrap_err().contains("exceeds block reward"));
+    }
+
+    /// What a block may carry besides ordinary spends. These are the rules as
+    /// they stand, and a change to one of them changes which blocks are valid.
+    #[test]
+    fn odd_transactions_in_a_block_are_judged_as_they_always_were() {
+        let height = 1_000u64;
+        let coin = OutPoint { tx_hash: [5u8; 32], vout: 0 };
+        let state = state_with_utxo(coin.clone());
+        let out = |value| TxOut { value, public_key_hash: [8u8; 32], recovery: None };
+        let try_block = |tx: Transaction| {
+            state.clone().process_block(&Block::new([0u8; 32], vec![coinbase_at(height, 1), tx], u64::MAX, 0), height, true).map(|_| ())
+        };
+        let bare = |outputs: Vec<TxOut>| Transaction { inputs: vec![], outputs, witnesses: vec![] };
+        let spend = |outputs: Vec<TxOut>| Transaction {
+            inputs: vec![TxIn { previous_output_hash: coin.tx_hash, vout: 0 }],
+            outputs,
+            witnesses: vec![],
+        };
+
+        // No inputs: coins from nowhere are refused, and so is the Layer 2 hook.
+        assert!(try_block(bare(vec![out(5)])).unwrap_err().contains("outputs exceed inputs"));
+        assert!(try_block(bare(vec![out(0)])).unwrap_err().contains("Layer-2"));
+        // Nothing in and nothing out changes nothing, and is let through.
+        assert_eq!(try_block(bare(vec![])), Ok(()));
+        // An input and no output: all of it is fee.
+        assert_eq!(try_block(spend(vec![])), Ok(()));
+        // An output of nothing is an output like any other.
+        assert_eq!(try_block(spend(vec![out(0)])), Ok(()));
+    }
+
     #[test]
     fn mempool_policy_requires_one_witness_per_input() {
         let op = OutPoint { tx_hash: [5u8; 32], vout: 0 };
@@ -1032,6 +1185,9 @@ mod validation_tests {
         assert!(checked_output_sum(&[out(MAX_MONEY), out(1)]).is_err());
         assert!(checked_output_sum(&[out(u64::MAX), out(2)]).is_err());
         assert_eq!(checked_output_sum(&[out(10), out(20)]), Ok(30));
+        // The limit itself is a valid amount.
+        assert_eq!(checked_output_sum(&[out(MAX_MONEY)]), Ok(MAX_MONEY));
+        assert_eq!(checked_output_sum(&[out(MAX_MONEY - 1), out(1)]), Ok(MAX_MONEY));
     }
 
     #[test]

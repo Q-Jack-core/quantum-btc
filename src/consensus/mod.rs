@@ -341,6 +341,95 @@ mod validation_tests {
         assert!(ConsensusEngine::verify_before_connect(&good, HEIGHT, MAX_TARGET, &late).unwrap_err().contains("MTP"));
     }
 
+    /// The target a block has to name is the curve from the genesis anchor, with
+    /// two pieces of history built in: block 1938 took the easiest target, and
+    /// from then on the curve counts 1700 blocks fewer. A change to either would
+    /// turn away the chain that exists.
+    #[test]
+    fn the_required_target_keeps_the_history_of_the_chain() {
+        let (anchor_time, anchor_target) = (1_700_000_000u64, 0x0000_0000_00FF_FFFFu64);
+        // Two hours behind schedule, so that the curve has moved off the anchor.
+        let late = |height: u64| anchor_time + 600 * height + 7200;
+        let curve = |counted: u64, time: u64| asert::calculate_asert_target(anchor_target, anchor_time, time, counted, false);
+        let target = |height: u64, time: u64| ConsensusEngine::calculate_next_target(anchor_time, anchor_target, time, height);
+
+        // The first block takes the target of the anchor, whatever its time.
+        assert_eq!(target(0, late(0)), anchor_target);
+        assert_eq!(target(1, late(1)), anchor_target);
+        // Up to the exception every block counts.
+        for height in [2, 100, 1937] {
+            assert_eq!(target(height, late(height)), curve(height, late(height)), "height {height}");
+            assert_ne!(target(height, late(height)), anchor_target, "height {height}");
+            assert_ne!(target(height, late(height)), curve(height - 1, late(height)), "height {height}");
+        }
+        // The exception itself.
+        assert_eq!(target(1938, late(1938)), 0x0000_00FF_FFFF_FFFF);
+        assert_eq!(target(1938, anchor_time), 0x0000_00FF_FFFF_FFFF);
+        // After it, 1700 blocks fewer.
+        for height in [1939, 21_500, 40_000] {
+            let time = anchor_time + 600 * (height - 1700) + 7200;
+            assert_eq!(target(height, time), curve(height - 1700, time), "height {height}");
+            assert_ne!(target(height, time), curve(height - 1699, time), "height {height}");
+            assert_ne!(target(height, time), 0x0000_00FF_FFFF_FFFF, "height {height}");
+        }
+
+        // What a block is held to is the same number. The curve stops at its own
+        // ceiling, and the exception is the easiest target there is.
+        let required = |height: u64, time: u64| ConsensusEngine::required_target(anchor_time, anchor_target, time, height);
+        assert_eq!(required(100, late(100)), target(100, late(100)));
+        let month_late = late(100) + 30 * 86_400;
+        assert_eq!(required(100, month_late), 0x0000_0000_FFFF_FFFF);
+        assert_eq!(required(1938, late(1938)), MAX_TARGET);
+    }
+
+    /// The three limits on a block, each on its own: over it the block is
+    /// refused, exactly at it the block goes on to the checks that follow.
+    #[test]
+    fn a_block_over_a_limit_is_refused_and_one_at_it_is_not() {
+        use crate::config::{MAX_BLOCK_SIGOPS, MAX_BLOCK_SIZE_BYTES, MAX_BLOCK_WEIGHT};
+        // Below the fork height a block names its own target, so nothing has to
+        // be mined here.
+        const HEIGHT: u64 = 5;
+        let check = |b: &Block| ConsensusEngine::verify_before_connect(b, HEIGHT, 0, &[5, 6, 7]);
+        let over = |b: &Block| check(b).is_err_and(|e| e.contains("size, weight or sigops"));
+        let block = |inputs: usize, outputs: usize, signature: usize| {
+            let t = Transaction {
+                inputs: (0..inputs).map(|n| TxIn { previous_output_hash: [1; 32], vout: n as u32 }).collect(),
+                outputs: (0..outputs).map(|_| TxOut { value: 1, public_key_hash: [2; 32], recovery: None }).collect(),
+                witnesses: vec![TxWitness { signature: vec![3; signature], public_key: vec![] }],
+            };
+            Block::new([0u8; 32], vec![t], u64::MAX, 0)
+        };
+
+        // Size. A byte of signature adds one to the size and little to the weight.
+        let room = MAX_BLOCK_SIZE_BYTES - block(1, 1, 0).get_physical_size();
+        let full = block(1, 1, room);
+        assert_eq!(full.get_physical_size(), MAX_BLOCK_SIZE_BYTES);
+        assert!(full.get_block_weight() < MAX_BLOCK_WEIGHT as u64 && full.get_block_sigops() < MAX_BLOCK_SIGOPS as usize);
+        assert_eq!(check(&full), Ok(()));
+        assert!(over(&block(1, 1, room + 1)));
+
+        // Weight. Outputs weigh about four times their size.
+        let outputs = 198_000;
+        let room = (MAX_BLOCK_WEIGHT as u64 - block(1, outputs, 0).get_block_weight()) as usize;
+        let full = block(1, outputs, room);
+        assert_eq!(full.get_block_weight(), MAX_BLOCK_WEIGHT as u64);
+        assert!(full.get_physical_size() < MAX_BLOCK_SIZE_BYTES && full.get_block_sigops() < MAX_BLOCK_SIGOPS as usize);
+        assert_eq!(check(&full), Ok(()));
+        assert!(over(&block(1, outputs, room + 1)));
+
+        // Signature checks, one for each input.
+        let most = MAX_BLOCK_SIGOPS as usize;
+        let full = block(most, 1, 0);
+        assert!(full.get_physical_size() < MAX_BLOCK_SIZE_BYTES && full.get_block_weight() < MAX_BLOCK_WEIGHT as u64);
+        assert_eq!(check(&full), Ok(()));
+        assert!(over(&block(most + 1, 1, 0)));
+
+        // And below the fork height the block still has to meet the target it names.
+        let unmined = Block::new([0u8; 32], vec![tx(1)], 0, 0);
+        assert!(check(&unmined).unwrap_err().contains("legacy"));
+    }
+
     #[test]
     fn nothing_branches_off_below_a_checkpoint_we_have_passed() {
         let chain: Vec<[u8; 32]> = (0..=250u64).map(|h| { let mut x = [0u8; 32]; x[..8].copy_from_slice(&h.to_be_bytes()); x }).collect();
