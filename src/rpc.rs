@@ -321,7 +321,7 @@ impl RpcAuthConfig {
         };
         let trimmed = header_str.trim();
 
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        if trimmed.len() > 7 && trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("bearer ")) {
             let bearer = trimmed[7..].trim().as_bytes();
             if let Some(tok) = &self.explicit_token {
                 if ct_eq(bearer, tok.as_slice()) {
@@ -330,7 +330,7 @@ impl RpcAuthConfig {
             }
         }
 
-        if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+        if trimmed.len() > 6 && trimmed.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("basic ")) {
             let b64_part = trimmed[6..].trim();
             if let Some(expected_b64) = &self.explicit_basic_b64 {
                 if ct_eq(b64_part.as_bytes(), expected_b64.as_slice()) {
@@ -480,8 +480,30 @@ pub async fn start_rpc_server(port: u16, state: RpcState) {
     axum::serve(listener, app).await.unwrap();
 }
 
+/// The password for a new wallet. There has to be one: /api asks for no
+/// credentials unless some are set, so the password is all that guards the coins.
+fn new_password(given: Option<String>) -> Result<String, &'static str> {
+    match given {
+        Some(p) if !p.trim().is_empty() && p != crate::wallet::NO_PASSWORD_LOCK && p != crate::wallet::RPC_UNENCRYPTED_KEY => Ok(p),
+        _ => Err("A password is required to create or restore a wallet."),
+    }
+}
+
+/// The password to open a wallet with. The key of wallets that createwallet makes
+/// without a passphrase stands in the source, and those belong behind the cookie.
+fn open_password(given: Option<String>) -> Result<String, &'static str> {
+    match given {
+        Some(p) if p == crate::wallet::RPC_UNENCRYPTED_KEY => Err("Authentication failed: Invalid password."),
+        Some(p) if !p.trim().is_empty() => Ok(p),
+        _ => Ok(crate::wallet::NO_PASSWORD_LOCK.to_string()),
+    }
+}
+
 async fn api_wallet_unlock(State(state): State<RpcState>, Json(req): Json<WalletActionReq>) -> Json<WalletActionRes> {
-    let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
+    let pwd = match open_password(req.password) {
+        Ok(p) => p,
+        Err(e) => return Json(WalletActionRes { success: false, message: format!("Access Denied: {e}"), address: None, mnemonic: None }),
+    };
     match crate::wallet::QuantumWallet::load_from_disk_secure(&state.datadir, &req.wallet_name, &pwd) {
         Ok(mut w) => {
             let addr = w.qbtc_address.clone();
@@ -507,7 +529,10 @@ async fn api_wallet_gen(State(state): State<RpcState>, Json(req): Json<WalletAct
     let mut entropy = [0u8; 16]; UnwrapErr(SysRng).fill_bytes(&mut entropy);
     let mnemonic = Mnemonic::from_entropy(&entropy).unwrap();
     let phrase = mnemonic.to_string();
-    let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
+    let pwd = match new_password(req.password) {
+        Ok(p) => p,
+        Err(e) => return Json(WalletActionRes { success: false, message: e.to_string(), address: None, mnemonic: None }),
+    };
     
     match crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase) {
         Ok(mut w) => {
@@ -525,7 +550,10 @@ async fn api_wallet_gen(State(state): State<RpcState>, Json(req): Json<WalletAct
 
 async fn api_wallet_restore(State(state): State<RpcState>, Json(req): Json<WalletActionReq>) -> Json<WalletActionRes> {
     if let Some(phrase) = req.mnemonic {
-        let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
+        let pwd = match new_password(req.password) {
+            Ok(p) => p,
+            Err(e) => return Json(WalletActionRes { success: false, message: e.to_string(), address: None, mnemonic: None }),
+        };
         match crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase) {
             Ok(mut w) => {
                 if let Err(e) = w.create_on_disk_secure(&state.datadir, &req.wallet_name, &pwd) {
@@ -650,7 +678,10 @@ async fn get_tactical_balance(State(state): State<RpcState>, Json(req): Json<Bal
 // =============================================================================
 async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<TransferRequest>) -> Json<ApiResponse> {
     let target_wallet = req.wallet_name.unwrap_or_else(|| "default".to_string());
-    let pwd = req.password.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "CLI_DEFAULT_LOCK".to_string());
+    let pwd = match open_password(req.password) {
+        Ok(p) => p,
+        Err(e) => return Json(ApiResponse { success: false, message: format!("AUTHORIZATION FAILED: {e}"), tx_hash: None }),
+    };
     
     let mut my_wallet = match crate::wallet::QuantumWallet::load_from_disk_secure(&state.datadir, &target_wallet, &pwd) {
         Ok(w) => w,
@@ -676,17 +707,9 @@ async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<Transfe
     // Fetch physical height for UTXO maturity validation.
     let current_height = state.storage.get_chain_list().len() as u64;
     
-    // High-precision string parsing for financial exactness.
-    let amount_str = req.amount_qbtc.trim();
-    let amount_atomic: u64 = if let Some(dot_idx) = amount_str.find('.') {
-        let mut int_part = amount_str[..dot_idx].to_string();
-        let mut frac_part = amount_str[dot_idx + 1..].to_string();
-        if frac_part.len() > 8 { frac_part.truncate(8); }
-        while frac_part.len() < 8 { frac_part.push('0'); }
-        int_part.push_str(&frac_part);
-        int_part.parse().unwrap_or(0)
-    } else {
-        amount_str.parse::<u64>().unwrap_or(0).saturating_mul(100_000_000)
+    let Some(amount_atomic) = crate::wallet::parse_amount(req.amount_qbtc.trim()) else {
+        my_wallet.zeroize_secrets();
+        return Json(ApiResponse { success: false, message: "INVALID AMOUNT: use a number like 10.5, with at most 8 decimals.".to_string(), tx_hash: None });
     };
 
     let mut root_h = Sha256::new(); root_h.update(&my_wallet.public_key);
@@ -805,10 +828,9 @@ async fn execute_transfer(State(state): State<RpcState>, Json(req): Json<Transfe
 }
 
 async fn get_tx_status(State(state): State<RpcState>, Json(req): Json<TxStatusRequest>) -> Json<TxStatusResponse> {
-    let mut hash_bytes = [0u8; 32];
-    if req.tx_hash.len() == 64 {
-        for i in 0..32 { hash_bytes[i] = u8::from_str_radix(&req.tx_hash[i*2..i*2+2], 16).unwrap_or(0); }
-    } else { return Json(TxStatusResponse { status: "INVALID_HASH".to_string() }); }
+    let Some(hash_bytes) = crate::wallet::parse_key_hash(&req.tx_hash) else {
+        return Json(TxStatusResponse { status: "INVALID_HASH".to_string() });
+    };
 
     let mp = state.mempool.lock().unwrap_or_else(|e| e.into_inner());
     if mp.tx_pool.contains_key(&hash_bytes) { return Json(TxStatusResponse { status: "PENDING".to_string() }); }
@@ -1194,5 +1216,91 @@ mod validation_tests {
             .body(axum::body::Body::empty())
             .unwrap();
         assert!(!browser_request_blocked(&tauri_req, &cfg.allowed_origins));
+    }
+
+    fn test_state(dir: &tempfile::TempDir) -> RpcState {
+        let datadir = dir.path().to_str().unwrap().to_string();
+        let (utxo_tx, utxo_rx) = tokio::sync::mpsc::channel(128);
+        crate::utxo::UtxoActor::new(crate::utxo::UtxoState::new(), utxo_rx).run();
+        let (p2p_tx, _) = tokio::sync::mpsc::channel(32);
+        RpcState {
+            port: 8000,
+            storage: Arc::new(QuantumStorage::new(format!("{datadir}/vault"))),
+            datadir,
+            mempool: Arc::new(Mutex::new(QuantumMempool::new())),
+            latest_block: Arc::new(Mutex::new(Block::genesis())),
+            utxo_tx,
+            p2p_tx,
+            explorer_enabled: false,
+        }
+    }
+
+    fn action(name: &str, password: Option<&str>, mnemonic: Option<&str>) -> Json<WalletActionReq> {
+        Json(serde_json::from_value(serde_json::json!({
+            "wallet_name": name, "password": password, "mnemonic": mnemonic,
+        })).unwrap())
+    }
+
+    /// Without credentials set, /api asks for none. A password that anyone can
+    /// read in the source must not open or lock a wallet there.
+    #[tokio::test]
+    async fn passwords_from_the_source_are_no_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let phrase = bip39::Mnemonic::from_entropy(&[0x42; 16]).unwrap().to_string();
+
+        for (n, password) in [None, Some(""), Some("  "), Some("CLI_DEFAULT_LOCK"), Some(crate::wallet::RPC_UNENCRYPTED_KEY)].into_iter().enumerate() {
+            let made = api_wallet_gen(State(state.clone()), action(&format!("g{n}"), password, None)).await;
+            assert!(!made.0.success && made.0.mnemonic.is_none(), "wallet_gen took {password:?}");
+            let made = api_wallet_restore(State(state.clone()), action(&format!("r{n}"), password, Some(&phrase))).await;
+            assert!(!made.0.success, "wallet_restore took {password:?}");
+        }
+        assert!(crate::wallet::QuantumWallet::list_wallet_names(&state.datadir).is_empty());
+
+        // What createwallet makes without a passphrase, behind the cookie.
+        let wallet = crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+        wallet.create_on_disk_secure(&state.datadir, "custody", crate::wallet::RPC_UNENCRYPTED_KEY).unwrap();
+        let opened = api_wallet_unlock(State(state.clone()), action("custody", Some(crate::wallet::RPC_UNENCRYPTED_KEY), None)).await;
+        assert!(!opened.0.success, "wallet_unlock opened it");
+        let sent = execute_transfer(State(state.clone()), Json(serde_json::from_value(serde_json::json!({
+            "wallet_name": "custody", "password": crate::wallet::RPC_UNENCRYPTED_KEY,
+            "amount_qbtc": "1", "target_hex": wallet.qbtc_address,
+        })).unwrap())).await;
+        assert!(sent.0.message.starts_with("AUTHORIZATION FAILED"), "{}", sent.0.message);
+
+        // A wallet made without a password before this still opens.
+        wallet.create_on_disk_secure(&state.datadir, "old", "CLI_DEFAULT_LOCK").unwrap();
+        assert!(api_wallet_unlock(State(state.clone()), action("old", None, None)).await.0.success);
+        // And a real password works as it did.
+        assert!(api_wallet_gen(State(state.clone()), action("good", Some("a real one"), None)).await.0.success);
+        assert!(api_wallet_unlock(State(state), action("good", Some("a real one"), None)).await.0.success);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_with_an_unclear_amount_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let phrase = bip39::Mnemonic::from_entropy(&[0x43; 16]).unwrap().to_string();
+        let wallet = crate::wallet::QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+        wallet.create_on_disk_secure(&state.datadir, "w", "pw").unwrap();
+        for amount in ["", "abc", "1,5", "-1", "0", "0.000001", "1.000000019", "99999999999999", "1.2.3"] {
+            let sent = execute_transfer(State(state.clone()), Json(serde_json::from_value(serde_json::json!({
+                "wallet_name": "w", "password": "pw", "amount_qbtc": amount, "target_hex": wallet.qbtc_address,
+            })).unwrap())).await;
+            assert!(sent.0.message.starts_with("INVALID AMOUNT"), "{amount:?}: {}", sent.0.message);
+        }
+    }
+
+    #[test]
+    fn a_header_with_other_letters_does_not_stop_the_check() {
+        let cfg = RpcAuthConfig {
+            explicit_token: Some(Arc::new(Zeroizing::new(b"secret".to_vec()))),
+            explicit_basic_b64: None,
+            cookie_basic_b64: None,
+            allowed_origins: Arc::new(vec![]),
+        };
+        assert!(!cfg.verify_authorization("bearerééé".as_bytes(), false));
+        assert!(!cfg.verify_authorization("basicééé".as_bytes(), false));
+        assert!(cfg.verify_authorization(b"Bearer secret", false));
     }
 }

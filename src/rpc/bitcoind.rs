@@ -1187,7 +1187,7 @@ async fn dispatch_method(
                 "localrelay": true,
                 "timeoffset": 0,
                 "networkactive": true,
-                "connections": 8,
+                "connections": crate::network::CONNECTED_PEERS.load(std::sync::atomic::Ordering::Relaxed),
                 "relayfee": sats_to_btc_value(min_fee_per_kb),
                 "incrementalfee": sats_to_btc_value(min_fee_per_kb),
                 "warnings": "",

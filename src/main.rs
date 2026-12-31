@@ -147,57 +147,10 @@ macro_rules! println {
     };
 }
 
-/// An amount in QBTC as typed, in satoshis. Anything unclear is refused: zero,
-/// more than eight decimals, a comma, a sign.
-fn parse_cli_amount(text: &str) -> Option<u64> {
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
-    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) || fraction.len() > 8 {
-        return None;
-    }
-    let sats = format!("{whole}{fraction:0<8}").parse::<u64>().ok()?;
-    (quantum_btc::utxo::DUST_LIMIT..=quantum_btc::utxo::MAX_MONEY).contains(&sats).then_some(sats)
-}
-
-/// A public key hash typed as 64 hex digits. A wrong digit must not turn into
-/// some other address: coins sent there are gone.
-fn parse_cli_hash(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut hash = [0u8; 32];
-    for (i, byte) in hash.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(hash)
-}
-
-#[cfg(test)]
-mod cli_tests {
-    use super::*;
-
-    #[test]
-    fn amounts_are_read_exactly_or_refused() {
-        assert_eq!(parse_cli_amount("1"), Some(100_000_000));
-        assert_eq!(parse_cli_amount("1.5"), Some(150_000_000));
-        assert_eq!(parse_cli_amount(".5"), Some(50_000_000));
-        assert_eq!(parse_cli_amount("0.00000546"), Some(546));
-        for wrong in ["", ".", "0", "0.00000001", "1,5", "-1", "+1", "1.5x", "1.123456789", "1.2.3", "99999999999999999999", "21000001"] {
-            assert_eq!(parse_cli_amount(wrong), None, "{wrong}");
-        }
-    }
-
-    #[test]
-    fn a_mistyped_hash_is_no_address() {
-        let good = "ab".repeat(32);
-        assert_eq!(parse_cli_hash(&good), Some([0xAB; 32]));
-        assert_eq!(parse_cli_hash(&good.replacen('b', "g", 1)), None);
-        assert_eq!(parse_cli_hash(&good[1..]), None);
-        assert_eq!(parse_cli_hash(&"é".repeat(32)), None);
-    }
-}
-
 const MAX_PEERS: usize = 50;
+/// Blocks read for other nodes at one time. A new block is asked for by every
+/// peer at once, so this leaves room for all of them.
+const MAX_BLOCK_READS: usize = 100;
 const MAX_REORG_DEPTH: u64 = 864000;
 
 #[tokio::main]
@@ -593,6 +546,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     > = HashMap::new();
 
     //  Thundering Herd deduplication tracker with sliding window bounds.
+    let block_reads = Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_READS));
     let mut in_flight_txs: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
     let mut in_flight_queue: std::collections::VecDeque<[u8; 32]> =
         std::collections::VecDeque::new();
@@ -1669,6 +1623,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .prompt();
 
                     let old_password = match old_password_result {
+                        // Made through /api without a password, before one was required.
+                        Ok(pwd) if pwd.is_empty() => wallet::NO_PASSWORD_LOCK.to_string(),
                         Ok(pwd) => pwd,
                         Err(_) => {
                             println!("[INFO] Password modification aborted by user.");
@@ -1847,7 +1803,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &password,
                     ) {
                         Ok(my_wallet) => {
-                            let Some(amount_atomic) = parse_cli_amount(amount_str) else {
+                            let Some(amount_atomic) = quantum_btc::wallet::parse_amount(amount_str) else {
                                 println!("[ERROR] Transfer: '{}' is not an amount that can be sent.", amount_str);
                                 continue;
                             };
@@ -1887,7 +1843,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 println!(
                                     "[WARN] Transfer: Raw hex used. Checksum validation bypassed."
                                 );
-                                if let Some(hash) = parse_cli_hash(recipient_hex) {
+                                if let Some(hash) = quantum_btc::wallet::parse_key_hash(recipient_hex) {
                                     target_hash = hash;
                                     is_valid_target = true;
                                 }
@@ -2404,6 +2360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
 
             event = swarm.select_next_some() => {
+                network::CONNECTED_PEERS.store(swarm.network_info().num_peers(), Ordering::Relaxed);
                 match event {
                     libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         //  Instant drop for reconnecting zombie nodes.
@@ -2714,7 +2671,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 let tx = direct_resp_tx.clone();
                                                 let responder_id_clone = responder_id.clone();
 
+                                                // Busy: say so at once. The asker then takes the block in full.
+                                                let Ok(permit) = block_reads.clone().try_acquire_owned() else {
+                                                    let res = crate::network::SyncResponse::CompactBlockResponse { compact_block: None, responder: responder_id };
+                                                    let _ = swarm.behaviour_mut().req_resp.send_response(channel, res);
+                                                    continue;
+                                                };
                                                 network_tasks.spawn(async move {
+                                                    let _permit = permit;
                                                     //  Clone fallback identifier outside the closure.
                                                     let responder_fallback = responder_id_clone.clone();
                                                     let cb_response = tokio::task::spawn_blocking(move || {
@@ -2768,7 +2732,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 let tx = direct_resp_tx.clone();
                                                 let responder_id_clone = responder_id.clone();
 
+                                                let Ok(permit) = block_reads.clone().try_acquire_owned() else {
+                                                    let res = crate::network::SyncResponse::BlockTxnResponse { block_hash, transactions: vec![], responder: responder_id };
+                                                    let _ = swarm.behaviour_mut().req_resp.send_response(channel, res);
+                                                    continue;
+                                                };
                                                 network_tasks.spawn(async move {
+                                                    let _permit = permit;
                                                     //  Clone fallback identifier outside the closure.
                                                     let responder_fallback = responder_id_clone.clone();
                                                     let txn_response = tokio::task::spawn_blocking(move || {

@@ -28,6 +28,9 @@ pub const DEFAULT_KEYPOOL_SIZE: u32 = 256;
 // Consecutive unused child addresses scanned during mnemonic recovery / rescan.
 pub const DEFAULT_GAP_LIMIT: u32 = 256;
 
+/// What /api used to lock a wallet with when it was given no password.
+pub const NO_PASSWORD_LOCK: &str = "CLI_DEFAULT_LOCK";
+
 // Internal disk keystore key used only when an RPC caller explicitly creates an
 // unencrypted wallet via `createwallet` with an empty passphrase.
 pub const RPC_UNENCRYPTED_KEY: &str = "QBTC_RPC_UNENCRYPTED_KEYSTORE";
@@ -829,9 +832,54 @@ impl QuantumWallet {
     }
 }
 
+/// An amount in QBTC as typed, in satoshis. Anything unclear is refused: zero,
+/// more than eight decimals, a comma, a sign.
+pub fn parse_amount(text: &str) -> Option<u64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) || fraction.len() > 8 {
+        return None;
+    }
+    let sats = format!("{whole}{fraction:0<8}").parse::<u64>().ok()?;
+    (crate::utxo::DUST_LIMIT..=crate::utxo::MAX_MONEY).contains(&sats).then_some(sats)
+}
+
+/// A public key hash typed as 64 hex digits. A wrong digit must not turn into
+/// some other address: coins sent there are gone.
+pub fn parse_key_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(hash)
+}
+
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn amounts_are_read_exactly_or_refused() {
+        assert_eq!(parse_amount("1"), Some(100_000_000));
+        assert_eq!(parse_amount("1.5"), Some(150_000_000));
+        assert_eq!(parse_amount(".5"), Some(50_000_000));
+        assert_eq!(parse_amount("0.00000546"), Some(546));
+        for wrong in ["", ".", "0", "0.00000001", "1,5", "-1", "+1", "1.5x", "1.123456789", "1.2.3", "99999999999999999999", "21000001"] {
+            assert_eq!(parse_amount(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_hash_is_no_address() {
+        let good = "ab".repeat(32);
+        assert_eq!(parse_key_hash(&good), Some([0xAB; 32]));
+        assert_eq!(parse_key_hash(&good.replacen('b', "g", 1)), None);
+        assert_eq!(parse_key_hash(&good[1..]), None);
+        assert_eq!(parse_key_hash(&"é".repeat(32)), None);
+    }
 
     #[test]
     fn decode_accepts_only_32_byte_payloads() {

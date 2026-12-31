@@ -53,15 +53,25 @@ impl ReputationManager {
         if self.profiles.len() <= MAX_PROFILES {
             return;
         }
-        // Keep peers in good standing and peers that are still banned; dropping
-        // a ban record would let that peer straight back in. Neutral and
-        // penalized-but-not-banned profiles go first.
-        self.profiles.retain(|_, profile| profile.score >= INITIAL_TRUST || profile.score <= BAN_THRESHOLD);
+        // A peer in full standing is treated like one nobody has seen, so its
+        // profile can go. New identities are cheap, and kept, these would fill
+        // the table without end.
+        self.profiles.retain(|_, p| p.score < INITIAL_TRUST || p.consecutive_timeouts > 0);
         if self.profiles.len() > MAX_PROFILES {
-            // Still full (e.g. mostly bans): drop bans that have already expired.
-            let now = Self::current_time();
-            self.profiles.retain(|_, profile| {
-                profile.score > BAN_THRESHOLD || now.saturating_sub(profile.last_active) < 7200
+            // Then everyone who is not banned: dropping a ban record would let
+            // that peer straight back in.
+            self.profiles.retain(|_, p| p.score <= BAN_THRESHOLD);
+        }
+        if self.profiles.len() > MAX_PROFILES {
+            // Bans only. The older half is the closest to running out.
+            let mut since: Vec<u64> = self.profiles.values().map(|p| p.last_active).collect();
+            since.sort_unstable();
+            let middle = since[since.len() / 2];
+            let mut spare = self.profiles.len() / 2;
+            self.profiles.retain(|_, p| {
+                let drop = spare > 0 && p.last_active <= middle;
+                spare -= usize::from(drop);
+                !drop
             });
         }
     }
@@ -172,5 +182,26 @@ mod hardening_tests {
         }
 
         assert!(!rm.is_trusted(&bad), "ban record must not be dropped when the table overflows");
+    }
+
+    #[test]
+    fn new_identities_cannot_grow_the_table_without_end() {
+        let mut rm = ReputationManager::new();
+        let bad = PeerId::random();
+        rm.report_offense(&bad, NetworkOffense::InvalidSignature);
+        let warned = PeerId::random();
+        rm.report_offense(&warned, NetworkOffense::MalformedData);
+        for _ in 0..(MAX_PROFILES * 2) {
+            rm.is_trusted(&PeerId::random());
+        }
+        assert!(rm.profiles.len() <= MAX_PROFILES + 1, "{}", rm.profiles.len());
+        assert!(!rm.is_trusted(&bad));
+        assert_eq!(rm.get_score(&warned), INITIAL_TRUST - PENALTY_MALFORMED_DATA);
+
+        // The same when every identity has been banned.
+        for _ in 0..(MAX_PROFILES * 2) {
+            rm.report_offense(&PeerId::random(), NetworkOffense::InvalidSignature);
+        }
+        assert!(rm.profiles.len() <= MAX_PROFILES + 1, "{}", rm.profiles.len());
     }
 }

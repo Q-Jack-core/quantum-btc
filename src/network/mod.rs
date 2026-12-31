@@ -12,6 +12,10 @@ pub mod wide_cbor;
 use crate::block::{Block, BlockHeader};
 use crate::transaction::Transaction;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicUsize;
+
+/// Peers connected right now, for getnetworkinfo.
+pub static CONNECTED_PEERS: AtomicUsize = AtomicUsize::new(0);
 
 // Dedicated structures for the request-response data pipeline.
 // Bypasses Gossipsub to prevent network flooding and MTU overflow during historical sync.
