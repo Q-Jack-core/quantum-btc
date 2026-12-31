@@ -388,6 +388,11 @@ impl QuantumWallet {
         let data = fs::read(&file_path).map_err(|_| format!("Keystore file '{}.dat' not found in datadir.", name))?;
         
         if let Ok(keystore) = bincode::deserialize::<EncryptedKeystoreV2>(&data) {
+            // A damaged file can still parse. A nonce of another length would stop
+            // the program instead of giving an error.
+            if keystore.nonce.len() != 12 {
+                return Err("Unsupported wallet format.".to_string());
+            }
             let mut encryption_key = Zeroizing::new([0u8; 32]);
             pbkdf2_hmac::<Sha256>(password.as_bytes(), &keystore.salt, 100_000, &mut *encryption_key);
             let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*encryption_key));
@@ -927,6 +932,132 @@ mod hardening_tests {
             w2.derive_keypair_at(1).unwrap().0,
             w2.derive_keypair_at(2).unwrap().0
         );
+    }
+
+    #[test]
+    fn a_keystore_with_a_nonce_of_the_wrong_length_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().to_str().unwrap();
+        let wallet = QuantumWallet::restore_from_mnemonic(&phrase_from_byte(0x31)).unwrap();
+        wallet.create_on_disk_secure(datadir, "w", "pw").unwrap();
+        let path = format!("{datadir}/keystores/w.dat");
+        let mut keystore: EncryptedKeystoreV2 = bincode::deserialize(&fs::read(&path).unwrap()).unwrap();
+        for length in [0, 11, 13, 64] {
+            keystore.nonce = vec![7; length];
+            fs::write(&path, bincode::serialize(&keystore).unwrap()).unwrap();
+            assert!(QuantumWallet::load_from_disk_secure(datadir, "w", "pw").is_err());
+        }
+    }
+
+    /// A wallet on disk against a second one from the same words that never
+    /// touches the disk, through random loads, password changes, new addresses,
+    /// labels, a lost index file and damaged copies.
+    #[test]
+    fn a_wallet_on_disk_stays_the_wallet_it_was() {
+        let rounds = std::env::var("QBTC_TEST_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let pool = 4;
+        for round in 0..rounds {
+            let dir = tempfile::tempdir().unwrap();
+            let datadir = dir.path().to_str().unwrap();
+            let phrase = phrase_from_byte(0x40u8.wrapping_add(round as u8));
+            let model = QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+            let mut password = format!("first-{round}");
+            let mut given: Vec<(u32, String)> = Vec::new();
+            let mut labels: BTreeMap<String, String> = BTreeMap::new();
+
+            let mut wallet = QuantumWallet::restore_from_mnemonic(&phrase).unwrap();
+            wallet.create_on_disk_secure(datadir, "w", &password).unwrap();
+            wallet.ensure_keypool(datadir, "w", &password, pool, Some(true)).unwrap();
+            drop(wallet);
+            let keystore = format!("{datadir}/keystores/w.dat");
+
+            for step in 0..14 {
+                let what = format!("round {round} step {step}");
+                match random(7) {
+                    // The right password opens it, and it is the same wallet.
+                    0 => {
+                        let w = QuantumWallet::load_from_disk_secure(datadir, "w", &password).expect(&what);
+                        assert_eq!((&w.public_key, &w.qbtc_address), (&model.public_key, &model.qbtc_address), "{what}");
+                        let i = random(6) as u32;
+                        assert_eq!(w.derive_keypair_at(i).unwrap().0, model.derive_keypair_at(i).unwrap().0, "{what}");
+                    }
+                    // A wrong one does not.
+                    1 => {
+                        assert!(QuantumWallet::load_from_disk_secure(datadir, "w", "not it").is_err(), "{what}");
+                        assert!(QuantumWallet::load_from_disk_secure(datadir, "w", "").is_err(), "{what}");
+                    }
+                    // A new password takes the place of the old one.
+                    2 => {
+                        let w = QuantumWallet::load_from_disk_secure(datadir, "w", &password).expect(&what);
+                        let new = format!("next-{round}-{step}");
+                        w.save_to_disk_secure(datadir, "w", &new).expect(&what);
+                        assert!(QuantumWallet::load_from_disk_secure(datadir, "w", &password).is_err(), "{what}");
+                        password = new;
+                    }
+                    // A new address is one the words give, and never one given before.
+                    3 => {
+                        let entry = match QuantumWallet::allocate_next_address(datadir, "w", "") {
+                            Err(KeypoolError::KeypoolExhausted) => {
+                                let mut w = QuantumWallet::load_from_disk_secure(datadir, "w", &password).expect(&what);
+                                w.ensure_keypool(datadir, "w", &password, pool, None).expect(&what);
+                                QuantumWallet::allocate_next_address(datadir, "w", "")
+                            }
+                            other => other,
+                        }
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                        assert!(given.iter().all(|(i, a)| *i < entry.index && *a != entry.address), "{what}: an address was given twice");
+                        assert_eq!(entry.address, model.derive_public_entry_at(entry.index).unwrap().address, "{what}");
+                        given.push((entry.index, entry.address));
+                    }
+                    4 if !given.is_empty() => {
+                        let address = given[random(given.len() as u64) as usize].1.clone();
+                        let label = format!("label-{step}");
+                        QuantumWallet::set_address_label(datadir, "w", &address, &label).expect(&what);
+                        labels.insert(address, label);
+                    }
+                    // The index file is lost. Labels live only there.
+                    5 => {
+                        let _ = fs::remove_file(format!("{datadir}/keystores/w.idx"));
+                        let mut w = QuantumWallet::load_from_disk_secure(datadir, "w", &password).expect(&what);
+                        w.ensure_keypool(datadir, "w", &password, pool, None).expect(&what);
+                        labels.clear();
+                    }
+                    // The name is taken. And a damaged copy gives an error, or the
+                    // same wallet, but never another one and never a crash.
+                    _ => {
+                        let before = fs::read(&keystore).unwrap();
+                        assert!(model.create_on_disk_secure(datadir, "w", "other").is_err(), "{what}");
+                        assert_eq!(fs::read(&keystore).unwrap(), before, "{what}: the keystore was written over");
+                        let mut damaged = before.clone();
+                        let at = random(before.len() as u64) as usize;
+                        match random(3) {
+                            0 => damaged.truncate(at),
+                            1 => damaged[at] ^= 1 << random(8),
+                            _ => damaged[at] = damaged[at].wrapping_add(1 + random(255) as u8),
+                        }
+                        fs::write(format!("{datadir}/keystores/copy.dat"), &damaged).unwrap();
+                        if let Ok(w) = QuantumWallet::load_from_disk_secure(datadir, "copy", &password) {
+                            assert_eq!(w.public_key, model.public_key, "{what}: a damaged file opened as another wallet");
+                        }
+                        let _ = QuantumWallet::read_keystore_metadata(datadir, "copy");
+                    }
+                }
+                // After every step, what was given is still given, with its label.
+                let index = QuantumWallet::load_address_index(datadir, "w").expect(&what);
+                for (i, address) in &given {
+                    let entry = index.entries.get(i).unwrap_or_else(|| panic!("{what}: address {i} is gone"));
+                    assert!(entry.allocated && entry.address == *address, "{what}: address {i} is free again");
+                    assert_eq!(entry.label, labels.get(address).cloned().unwrap_or_default(), "{what}");
+                }
+            }
+        }
     }
 
     #[test]
