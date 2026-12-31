@@ -152,6 +152,9 @@ const MAX_PEERS: usize = 50;
 /// peer at once, so this leaves room for all of them.
 const MAX_BLOCK_READS: usize = 100;
 const MAX_REORG_DEPTH: u64 = 864000;
+/// Headers taken from one answer to GetHeaders. A peer that follows the
+/// protocol sends 500 at most.
+const MAX_HEADERS_PER_ANSWER: usize = 2000;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -2799,8 +2802,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                             //  FIX: Ephemeral Header Cache (AR Glasses)
                                             let mut local_header_cache = std::collections::HashMap::new();
+                                            let our_chain = storage.get_chain_list();
 
-                                            for header in headers {
+                                            // We ask for 500 at a time. The rest of an answer that is far
+                                            // longer is not looked at.
+                                            for header in headers.iter().take(MAX_HEADERS_PER_ANSWER) {
                                                 let mut hasher = Sha256::new();
                                                 let mut hb = Vec::new();
                                                 hb.extend_from_slice(&header.timestamp.to_be_bytes());
@@ -2816,9 +2822,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     let prev_idx_opt = storage.get_block_index(&header.previous_hash)
                                                         .or_else(|| local_header_cache.get(&header.previous_hash).cloned());
                                                     let incoming_height = prev_idx_opt.as_ref().map_or(0, |idx| idx.height + 1);
-                                                    let local_tip_height = storage.get_chain_list().len() as u64;
+                                                    let local_tip_height = our_chain.len() as u64;
 
                                                     if incoming_height > 0 && incoming_height < local_tip_height.saturating_sub(MAX_REORG_DEPTH) {
+                                                        continue;
+                                                    }
+                                                    // Below the fork height a header names its own target, so it
+                                                    // costs nothing to make. One that no checkpoint lets us follow
+                                                    // would only fill the index and the disk.
+                                                    if prev_idx_opt.is_some() && consensus::behind_passed_checkpoint(incoming_height, &hash, &our_chain) {
                                                         continue;
                                                     }
 

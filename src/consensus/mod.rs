@@ -265,6 +265,16 @@ fn parse_hex(hex: &str) -> [u8; 32] {
     bytes
 }
 
+/// Whether a block at `height` that is not ours has been ruled out by a
+/// checkpoint. Once our chain has passed a checkpoint, a chain that leaves it at
+/// or below that height would have another block where the checkpoint is, so
+/// nothing on it can ever be connected. `chain` is our chain, genesis first.
+pub fn behind_passed_checkpoint(height: u64, block_hash: &[u8; 32], chain: &[[u8; 32]]) -> bool {
+    let tip = chain.len().saturating_sub(1) as u64;
+    let passed = CHECKPOINTS.keys().copied().filter(|h| *h <= tip).max().unwrap_or(0);
+    height <= passed && chain.get(height as usize) != Some(block_hash)
+}
+
 // Validates block hash against hardcoded physical checkpoints via O(1) memory lookup.
 pub fn verify_checkpoint(height: u64, block_hash: &[u8; 32]) -> Result<(), &'static str> {
     if let Some(expected_hash) = CHECKPOINTS.get(&height) {
@@ -329,6 +339,22 @@ mod validation_tests {
         assert!(check(&bad, MAX_TARGET).unwrap_err().contains("witness commitment"));
         let late = [good.header.timestamp; 3];
         assert!(ConsensusEngine::verify_before_connect(&good, HEIGHT, MAX_TARGET, &late).unwrap_err().contains("MTP"));
+    }
+
+    #[test]
+    fn nothing_branches_off_below_a_checkpoint_we_have_passed() {
+        let chain: Vec<[u8; 32]> = (0..=250u64).map(|h| { let mut x = [0u8; 32]; x[..8].copy_from_slice(&h.to_be_bytes()); x }).collect();
+        let other = [0xEE; 32];
+        // 200 is the last checkpoint at or below a tip of 250.
+        assert!(behind_passed_checkpoint(1, &other, &chain));
+        assert!(behind_passed_checkpoint(200, &other, &chain));
+        assert!(!behind_passed_checkpoint(200, &chain[200], &chain));
+        assert!(!behind_passed_checkpoint(201, &other, &chain));
+        assert!(!behind_passed_checkpoint(251, &other, &chain));
+        // A node that is still syncing has passed fewer checkpoints.
+        assert!(!behind_passed_checkpoint(150, &other, &chain[..=160]));
+        assert!(behind_passed_checkpoint(100, &other, &chain[..=160]));
+        assert!(!behind_passed_checkpoint(1, &other, &chain[..=50]));
     }
 
     #[test]
