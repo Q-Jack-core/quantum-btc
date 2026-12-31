@@ -2568,7 +2568,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // L1 V2.0 CORE: Restored the ReqResp event wrapper.
                     libp2p::swarm::SwarmEvent::Behaviour(network::p2p::QbtcBehaviourEvent::ReqResp(event)) => {
                         match event {
-                            libp2p::request_response::Event::Message { peer, message } => {
+                            libp2p::request_response::Event::Message { peer, message, .. } => {
                                 // L0 FIREWALL: Protect Direct Pipeline from queued zombie requests.
                                 if !safe_lock!(reputation).is_trusted(&peer) {
                                     tracing::trace!("[TRACE] Firewall: Dropping ReqResp message from banned peer: {}", peer);

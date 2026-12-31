@@ -105,9 +105,8 @@ pub fn build_swarm(storage_path: &str, is_seed_node: bool) -> Result<libp2p::Swa
     );
 
     // 5. Kademlia DHT configuration for peer discovery.
-    let mut kad_config = kad::Config::default();
     // Isolate Kademlia network strictly to the QBTC protocol namespace.
-    kad_config.set_protocol_names(vec![StreamProtocol::new("/qbtc/kad/1.0.0")]);
+    let kad_config = kad::Config::new(StreamProtocol::new("/qbtc/kad/1.0.0"));
     
     let kad_store = kad::store::MemoryStore::new(local_peer_id);
     let mut kad = kad::Behaviour::with_config(local_peer_id, kad_store, kad_config);
@@ -136,16 +135,8 @@ pub fn build_swarm(storage_path: &str, is_seed_node: bool) -> Result<libp2p::Swa
         .with_tcp(
             tcp::Config::default(),
             noise::Config::new,
-            // Wrap the Yamux configuration in a closure to satisfy the FnOnce trait bound.
-            // This cleanly breaks the 256KB physical transmission ceiling.
-            || {
-                let mut cfg = yamux::Config::default();
-                #[allow(deprecated)]
-                cfg.set_max_buffer_size(16 * 1024 * 1024);
-                #[allow(deprecated)]
-                cfg.set_receive_window_size(16 * 1024 * 1024);
-                cfg
-            }
+            // Yamux sizes its receive windows itself since 0.13.
+            yamux::Config::default,
         )?
         // Wrap the TCP transport layer with a DNS resolver for seed domain resolution.
         .with_dns()?

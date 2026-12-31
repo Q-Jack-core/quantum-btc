@@ -31,7 +31,6 @@ impl<Req, Resp> Clone for Codec<Req, Resp> {
     }
 }
 
-#[async_trait::async_trait]
 impl<Req, Resp> libp2p::request_response::Codec for Codec<Req, Resp>
 where
     Req: Send + Serialize + DeserializeOwned,
